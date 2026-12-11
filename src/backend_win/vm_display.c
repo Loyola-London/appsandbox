@@ -991,11 +991,50 @@ fail:
 static volatile LONG64 g_next_display_token;
 UINT_PTR vm_display_token(VmDisplay *display) { return display ? display->token : 0; }
 
+static BOOL vm_display_driver_ready(const VmInstance *vm)
+{
+    LONG monitor_state;
+
+    if (!vm || !vm->running) {
+        return FALSE;
+    }
+
+    if (!vm->agent_online) {
+        ui_log(L"Display unavailable: guest agent is offline for \"%s\".",
+               vm->name);
+        return FALSE;
+    }
+
+    if (!vm->idd_ready) {
+        ui_log(L"Display unavailable: AppSandboxVDD is not ready in \"%s\".",
+               vm->name);
+        return FALSE;
+    }
+
+    monitor_state = InterlockedCompareExchange(
+        (volatile LONG *)&vm->display_monitor_state, 0, 0);
+
+    if (monitor_state != 1) {
+        ui_log(L"Display unavailable: AppSandboxVDD monitor is not enabled "
+               L"for \"%s\".",
+               vm->name);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 VmDisplay *vm_display_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd)
 {
     VmDisplay *d;
 
     if (!vm) return NULL;
+
+    if (!vm_display_driver_ready(vm)) {
+        ui_log(L"Not opening viewer for \"%s\": guest display driver is "
+               L"not active.", vm->name);
+        return NULL;
+    }
 
     d = (VmDisplay *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                 sizeof(VmDisplay));

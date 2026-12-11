@@ -324,14 +324,16 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         InterlockedExchange(&vm->display_monitor_state, state);
         asb_events_changed();
     } else if (strncmp(buf, "idd_status:", 11) == 0) {
-        /* Latch display readiness from the guest's own driver-state report
-           ("running" via devcon). This is the non-destructive readiness
-           signal -- it never touches the frame channel, so polling it can't
-           steal the single consumer slot or blank the display. asb_vm_idd_ready
-           gates display-open on it. */
-        vm->idd_ready = (strcmp(buf + 11, "ok") == 0);
-        ui_log(L"[%s] IDD driver: %S", vm->name, buf + 11);
-        asb_events_changed();
+    BOOL ready = strcmp(buf + 11, "ok") == 0;
+
+    vm->idd_ready = ready;
+
+    if (!ready) {
+        InterlockedExchange(&vm->display_monitor_state, 2);
+    }
+
+    ui_log(L"[%s] IDD driver: %S", vm->name, buf + 11);
+    asb_events_changed();
     } else if (strncmp(buf, "hyperv_video:", 13) == 0) {
         ui_log(L"[%s] Hyper-V Video: %S", vm->name, buf + 13);
         /* NULL-guard like notify_agent_status: headless never sets the HWND,
