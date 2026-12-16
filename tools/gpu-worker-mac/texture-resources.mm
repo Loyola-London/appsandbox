@@ -1,5 +1,6 @@
 #include "texture-resources.h"
 #include "metal-core.h"
+#include "standard-surface.h"
 #import <objc/message.h>
 
 #define BOOL ASBWindowsBOOL
@@ -30,6 +31,7 @@ void DXGIInfoMap::init(id<MTLDevice> device,bool)
     const bool apple9=[device supportsFamily:MTLGPUFamilyApple9];
     const bool bc=device.supportsBCTextureCompression;
     asb_apply_format_table(dxgi_info,apple9,bc);
+    if(device.supports32BitFloatFiltering)dxgi_info[DXGI_FORMAT_R32_FLOAT].flags|=0x800u;
     for(auto &row:dxgi_info){
         if(row.primaryPixelFormat&&!(row.flags&0x0du))
             row.textureBufferAlignment=static_cast<std::uint32_t>(
@@ -191,6 +193,14 @@ void initializeTextureFormats(id<MTLDevice> device)
         if ([device respondsToSelector:query])
             support64BitAtomics = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(device, query);
         asbInitializeFormats(device);
+        for(const auto format:{DXGI_FORMAT_R8G8_B8G8_UNORM,DXGI_FORMAT_G8R8_G8B8_UNORM}){
+            auto &row=dxgi_info[format];
+            row.primaryPixelFormat=MTLPixelFormatRGBA8Unorm;
+            row.swizzleKey=formatRecord(DXGI_FORMAT_R32G32B32_FLOAT).swizzleKey;
+            row.blockWidth=2;row.blockHeight=1;
+            row.ordinaryCastClass=4;row.flaggedCastClass=2;
+            row.flags=0x820u;
+        }
         const auto &packed=formatRecord(DXGI_FORMAT_B4G4R4A4_UNORM);
         if(packed.primaryPixelFormat==MTLPixelFormatABGR4Unorm){
             auto &rgba=dxgi_info[DXGI_FORMAT_A4B4G4R4_UNORM];
@@ -204,21 +214,28 @@ void initializeTextureFormats(id<MTLDevice> device)
     });
 }
 
+bool palettizedVideoFormat(std::uint32_t format)
+{
+    return format>=DXGI_FORMAT_AI44&&format<=DXGI_FORMAT_A8P8;
+}
+
 std::uint32_t packedVideoStorageFormat(std::uint32_t format)
 {
+    if(palettizedVideoFormat(format))return format==DXGI_FORMAT_A8P8?DXGI_FORMAT_R8G8_UINT:DXGI_FORMAT_R8_UINT;
     switch(format){
     case DXGI_FORMAT_AYUV:
     case DXGI_FORMAT_YUY2:return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_Y410:return DXGI_FORMAT_R10G10B10A2_UNORM;
     case DXGI_FORMAT_Y416:
-    case DXGI_FORMAT_Y210:return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case DXGI_FORMAT_Y210:
+    case DXGI_FORMAT_Y216:return DXGI_FORMAT_R16G16B16A16_UNORM;
     default:return DXGI_FORMAT_UNKNOWN;
     }
 }
 
 unsigned videoPixelsPerTexel(std::uint32_t format)
 {
-    return format == DXGI_FORMAT_YUY2 || format == DXGI_FORMAT_Y210 ? 2u : 1u;
+    return format == DXGI_FORMAT_YUY2 || format == DXGI_FORMAT_Y210 || format == DXGI_FORMAT_Y216 ? 2u : 1u;
 }
 
 bool nativePacked4444(const TextureDescription &source)
@@ -240,9 +257,9 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
     if (format >= std::size(dxgi_info))
         return result;
     const auto &row = formatRecord(static_cast<DXGI_FORMAT>(format));
-    if(format==DXGI_FORMAT_P010||format==DXGI_FORMAT_P016){
-        const auto &luma=formatRecord(DXGI_FORMAT_R16_UNORM);
-        const auto &chroma=formatRecord(DXGI_FORMAT_R16G16_UNORM);
+    if(format==DXGI_FORMAT_P010||format==DXGI_FORMAT_P016||format==DXGI_FORMAT_NV11){
+        const auto &luma=formatRecord(static_cast<DXGI_FORMAT>(planarVideoPlaneFormat(format,0)));
+        const auto &chroma=formatRecord(static_cast<DXGI_FORMAT>(planarVideoPlaneFormat(format,1)));
         if(luma.primaryPixelFormat&&chroma.primaryPixelFormat){
             result.pixelFormat=luma.primaryPixelFormat;
             result.properties=(luma.flags&chroma.flags)&~0x8000u;
@@ -251,8 +268,10 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
         return result;
     }
     if(const auto packed=packedVideoStorageFormat(format)){
-        result.pixelFormat=formatRecord(static_cast<DXGI_FORMAT>(packed)).primaryPixelFormat;
-        result.properties=0x800u;
+        const auto &physical=formatRecord(static_cast<DXGI_FORMAT>(packed));
+        result.pixelFormat=physical.primaryPixelFormat;
+        if(!palettizedVideoFormat(format))
+            result.properties=0x800u|(format==DXGI_FORMAT_AYUV?(physical.flags&0x3000u):0u);
         result.sampleCounts=1u<<1;
         return result;
     }
@@ -260,10 +279,12 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
     result.depthStencilFormat = row.depthStencilPixelFormat;
     result.textureBufferFormat = row.textureBufferPixelFormat;
     result.vertexFormat = row.vertexFormat;
+    if (row.vertexFormat && !row.isBlockCompressed() && row.blockWidth == 1 && row.blockHeight == 1)
+        result.vertexFormatBytes = row.ordinaryCastClass;
     result.properties = row.flags;
     if (result.pixelFormat || result.depthStencilFormat) {
         result.sampleCounts=(row.flags&0x8000u)?nativeRasterSampleCounts(device):(1u<<1);
-        if([device supportsFamily:MTLGPUFamilyMetal4]&&
+        if(!packedRgbTextureFormat(format)&&[device supportsFamily:MTLGPUFamilyMetal4]&&
             [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64]==65536&&
             ((row.flags>>9)&3)<=1){
             const auto pixel=static_cast<MTLPixelFormat>(result.pixelFormat?result.pixelFormat:result.depthStencilFormat);
@@ -278,12 +299,15 @@ FormatInfo queryFormatInfo(id<MTLDevice> device, std::uint32_t format)
 bool planarTextureDescription(const TextureDescription &source,std::uint32_t plane,TextureDescription &out)
 {
     if(planarVideoPlanes(source.format)!=2||plane>1||source.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
-        !source.width||!source.height||(source.width&1)||(source.height&1)||!source.depthOrArraySize||
+        !source.width||!source.height||!source.depthOrArraySize||
+        (source.format==DXGI_FORMAT_NV11?(source.width&3):((source.width|source.height)&1))||
         source.mipLevels!=1||source.sampleCount!=1||source.sampleQuality||source.layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
         (source.flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)||source.castableCount)return false;
     out=source;
     out.format=planarVideoPlaneFormat(source.format,plane);
-    if(plane){out.width>>=1;out.height>>=1;}
+    const auto subsample=planarVideoSubsample(source.format,plane);
+    out.width>>=subsample>>4;out.height>>=subsample&15;
+    out.flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return true;
 }
 
@@ -317,11 +341,16 @@ static bool projectTexture(const TextureDescription &source,bool linearBacking,N
 static MTLTextureDescriptor *newTextureDescriptorImpl(id<MTLDevice> device,
     const TextureDescription &source, MTLResourceOptions options,bool sparse,bool linearBacking,bool disableCompression)
 {
+    if(packedRgbTextureFormat(source.format)&&(sparse||linearBacking||source.sampleCount!=1||
+        (source.flags&(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL|
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))))return nil;
     if(const auto packed=packedVideoStorageFormat(source.format)){
         const auto pixels=videoPixelsPerTexel(source.format);
+        const auto allowedFlags=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE|D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS|
+            (source.format==DXGI_FORMAT_AYUV?D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET:0);
         if(sparse||source.dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||!source.width||(source.width%pixels)||
-            source.mipLevels!=1||source.sampleCount!=1||source.sampleQuality||source.castableCount||
-            (source.flags&~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE|D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)))return nil;
+            !source.mipLevels||(source.mipLevels!=1&&source.format!=DXGI_FORMAT_AYUV)||
+            source.sampleCount!=1||source.sampleQuality||source.castableCount||(source.flags&~allowedFlags))return nil;
         auto physical=source;
         physical.width/=pixels;
         physical.format=packed;
@@ -348,7 +377,7 @@ static MTLTextureDescriptor *newTextureDescriptorImpl(id<MTLDevice> device,
         D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
         D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     if (!source.width || !source.height || !source.depthOrArraySize ||
-        !source.sampleCount || !nativeSampleQuality(source.sampleCount,source.sampleQuality) || (source.flags & ~supportedFlags) ||
+        !source.sampleCount || !nativeSampleQuality(device,source.sampleCount,source.sampleQuality) || (source.flags & ~supportedFlags) ||
         (source.layout != (sparse?D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE:D3D12_TEXTURE_LAYOUT_UNKNOWN) &&
             !(linearBacking&&source.layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR)) ||
         source.dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
@@ -570,6 +599,7 @@ static bool planarPlacement(id<MTLDevice> device,const TextureDescription &sourc
         if(!projectTexture(source,false,native))return false;
         if(formatRecord(DXGI_FORMAT_NV12).primaryPixelFormat!=formatRecord(DXGI_FORMAT_R8_UNORM).primaryPixelFormat)
             return false;
+        native.flags|=TextureUnorderedAccess;
         placement=placePlanarTexture(device,native,options);
         return placement.size&&placement.alignment&&placement.chromaOffset<placement.size;
     }
@@ -621,7 +651,7 @@ bool linearTextureLayout(id<MTLDevice> device,const TextureDescription &source,L
     layout.fixedRowPitch=rowPitch;layout.fixedImagePitch=imagePitch;
     if(source.dimension<D3D12_RESOURCE_DIMENSION_TEXTURE1D||source.dimension>D3D12_RESOURCE_DIMENSION_TEXTURE3D||
         !source.depthOrArraySize||source.sampleCount!=1||source.format>=std::size(dxgi_info)||
-        (source.flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)||source.format==106||source.format==110)return false;
+        (source.flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)||source.format==106)return false;
     const auto count=planarVideoPlanes(source.format);
     for(unsigned plane=0;plane<count;++plane){
         TextureDescription physical=source;
@@ -634,12 +664,16 @@ bool linearTextureLayout(id<MTLDevice> device,const TextureDescription &source,L
         if(const auto packed=packedVideoStorageFormat(physical.format))physical.format=packed;
         const auto &row=formatRecord(physical.castableCount?textureBitStorageFormat(static_cast<DXGI_FORMAT>(physical.format)):
             static_cast<DXGI_FORMAT>(physical.format));
+        if(!row.primaryPixelFormat)return false;
         const bool compressed=row.isBlockCompressed();
-        const auto native=compressed?row.compressedBlockBytes():[device minimumLinearTextureAlignmentForPixelFormat:row.primaryPixelFormat];
-        if(!row.primaryPixelFormat||!native||native>UINT32_MAX)return false;
+        const bool depth=row.primaryPixelFormat==row.depthStencilPixelFormat;
+        if(depth&&!linearDepthFormat(physical.format))return false;
+        const auto native=depth?NSUInteger(256):compressed?row.compressedBlockBytes():
+            [device minimumLinearTextureAlignmentForPixelFormat:row.primaryPixelFormat];
+        if(!native||native>UINT32_MAX)return false;
         auto &p=layout.planes[plane];
         p.alignment=rowMajor?256u:static_cast<std::uint32_t>(compressed?native:std::max<NSUInteger>(256,native));
-        p.blockWidth=pixels>1?pixels:compressed?row.blockWidth:1;
+        p.blockWidth=pixels>1?pixels:(compressed||packedRgbTextureFormat(physical.format))?row.blockWidth:1;
         p.blockHeight=compressed?row.blockHeight:1;
         p.blockBytes=compressed?row.compressedBlockBytes():row.ordinaryCastClass;
         if(rowMajor){
@@ -647,7 +681,11 @@ bool linearTextureLayout(id<MTLDevice> device,const TextureDescription &source,L
             if(rowPitch)p.alignment=static_cast<std::uint32_t>(std::min<std::uint64_t>(p.alignment,rowPitch&-rowPitch));
             if(imagePitch)p.alignment=static_cast<std::uint32_t>(std::min<std::uint64_t>(p.alignment,imagePitch&-imagePitch));
         }
-        p.subsample=plane&&count>1?0x11:0;
+        p.subsample=planarVideoSubsample(source.format,plane);
+    }
+    if(source.format==DXGI_FORMAT_NV11){
+        if(layout.planes[1].alignment>UINT32_MAX/2)return false;
+        layout.planes[0].alignment=std::max(layout.planes[0].alignment,layout.planes[1].alignment*2);
     }
     LinearSubresourceLayout subresource{};
     return describeLinearTexture(source,layout,0,subresource,layout.bytes)&&layout.bytes<=device.maxBufferLength;
@@ -658,13 +696,16 @@ NativeTextureStorage newLinearTexture(id<MTLBuffer> buffer,NSUInteger offset,con
 {
     NativeTextureStorage storage;
     if(!buffer||buffer.storageMode!=MTLStorageModeShared||rgb96TextureFormat(source.format)||nativePacked4444(source)||
-        source.dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D||
+        packedRgbTextureFormat(source.format)||source.dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D||
         source.depthOrArraySize!=1||textureMipLevels(source)!=1||offset>buffer.length||layout.bytes>buffer.length-offset)
         return storage;
     for(unsigned plane=0;plane<planarVideoPlanes(source.format);++plane){
         TextureDescription physical=source;
         if(planarVideoPlanes(source.format)>1&&!planarTextureDescription(source,plane,physical)){storage.release();return {};}
-        if(formatRecord(static_cast<DXGI_FORMAT>(physical.format)).isBlockCompressed()){storage.release();return {};}
+        const auto &row=formatRecord(static_cast<DXGI_FORMAT>(physical.format));
+        if(row.isBlockCompressed()||!row.primaryPixelFormat||row.primaryPixelFormat==row.depthStencilPixelFormat){
+            storage.release();return {};
+        }
         LinearSubresourceLayout subresource{};std::uint64_t bytes=0;
         if(!describeLinearTexture(source,layout,plane,subresource,bytes)||bytes!=layout.bytes){storage.release();return {};}
         auto *descriptor=newTextureDescriptor(buffer.device,physical,
@@ -680,28 +721,51 @@ NativeTextureStorage newLinearTexture(id<MTLBuffer> buffer,NSUInteger offset,con
     storage.format=source.format;return storage;
 }
 
-id<MTLTexture> newSharedSurfaceTexture(id<MTLDevice> device, void *storage, NSUInteger length,
+NativeTextureStorage newSharedSurfaceStorage(id<MTLDevice> device, void *storage, NSUInteger length,
     std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
     std::shared_ptr<void> lease)
 {
     if (!device || !storage || !lease || !width || !height || !rowPitch || !length || (length & 65535) ||
-        (reinterpret_cast<std::uintptr_t>(storage) & 16383) || std::uint64_t(rowPitch) * height > length)
-        return nil;
+        (reinterpret_cast<std::uintptr_t>(storage) & 16383) || rowPitch * asb_surface_rows(format, height) > length)
+        return {};
     initializeTextureFormats(device);
     TextureDescription description{width, height, 3, format, 1, 1, 1, 0, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-    auto *descriptor = newTextureDescriptor(device, description,
-        MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked);
-    if (!descriptor) return nil;
-    const auto alignment = [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
-    if (!alignment || rowPitch % alignment) { [descriptor release]; return nil; }
     auto buffer = [device newBufferWithBytesNoCopy:storage length:length
         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked
         deallocator:^(void *, NSUInteger) { (void)lease; }];
-    if (!buffer) { [descriptor release]; return nil; }
-    auto texture = [buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:rowPitch];
-    [descriptor release];
+    if (!buffer) return {};
+    NativeTextureStorage texture;
+    if (asb_surface_video_format(format)) {
+        description.flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        LinearTextureLayout layout{};
+        LinearSubresourceLayout luma{}, chroma{};
+        std::uint64_t bytes = 0;
+        if (linearTextureLayout(device, description, layout) &&
+            describeLinearTexture(description, layout, 0, luma, bytes) &&
+            describeLinearTexture(description, layout, 1, chroma, bytes) &&
+            luma.rowPitch == rowPitch && chroma.rowPitch == rowPitch &&
+            chroma.offset == std::uint64_t(rowPitch) * height)
+            texture = newLinearTexture(buffer, 0, description, layout);
+    } else {
+        auto *descriptor = newTextureDescriptor(device, description,
+            MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked);
+        if (descriptor) {
+            const auto alignment = [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
+            if (alignment && !(rowPitch % alignment))
+                texture = NativeTextureStorage([buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:rowPitch], format);
+            [descriptor release];
+        }
+    }
     [buffer release];
     return texture;
+}
+
+id<MTLTexture> newSharedSurfaceTexture(id<MTLDevice> device, void *storage, NSUInteger length,
+    std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
+    std::shared_ptr<void> lease)
+{
+    if (asb_surface_video_format(format)) return nil;
+    return newSharedSurfaceStorage(device, storage, length, width, height, format, rowPitch, std::move(lease)).primary;
 }
 
 bool resourceAllocation(id<MTLDevice> device, const TextureDescription &source,
@@ -783,11 +847,12 @@ bool resourceAllocation(id<MTLDevice> device, const TextureDescription &source,
         if(const auto packed=packedVideoStorageFormat(source.format))
             score=std::uint64_t(width)*height*formatRecord(static_cast<DXGI_FORMAT>(packed)).ordinaryCastClass/
                 videoPixelsPerTexel(source.format);
-        if(source.format==DXGI_FORMAT_P010||source.format==DXGI_FORMAT_P016){
-            const auto &luma=formatRecord(DXGI_FORMAT_R16_UNORM);
-            const auto &chroma=formatRecord(DXGI_FORMAT_R16G16_UNORM);
+        if(source.format==DXGI_FORMAT_P010||source.format==DXGI_FORMAT_P016||source.format==DXGI_FORMAT_NV11){
+            const auto &luma=formatRecord(static_cast<DXGI_FORMAT>(planarVideoPlaneFormat(source.format,0)));
+            const auto &chroma=formatRecord(static_cast<DXGI_FORMAT>(planarVideoPlaneFormat(source.format,1)));
+            const auto subsample=planarVideoSubsample(source.format,1);
             score=std::uint64_t(width)*height*luma.flaggedCastClass+
-                std::uint64_t(width/2)*(height/2)*chroma.flaggedCastClass;
+                std::uint64_t(width>>(subsample>>4))*(height>>(subsample&15))*chroma.flaggedCastClass;
         }
         if(tight){
             if(!native.align||!native.size)return false;

@@ -143,12 +143,8 @@ HRESULT createDeviceImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_CREATEDEVIC
             status=DXGI_ERROR_UNSUPPORTED;
 #endif
         const auto coreVersion=version==D3D12DDI_SUPPORTED_0101||interface102Family(version)?D3D12DDI_SUPPORTED_0100:version;
-        if(SUCCEEDED(status)&&((coreVersion==D3D12DDI_SUPPORTED_0100&&(!samplerCoordinateShaderModel||!device->transport.samplerCoordinatesSupported()))||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099)&&!device->transport.dynamicRasterStateSupported())||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099||coreVersion==D3D12DDI_SUPPORTED_0098)&&!device->transport.independentDevicesSupported())||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099||coreVersion==D3D12DDI_SUPPORTED_0098||coreVersion==D3D12DDI_SUPPORTED_0097)&&!device->transport.triangleFanSupported())||
-            ((coreVersion==D3D12DDI_SUPPORTED_0100||coreVersion==D3D12DDI_SUPPORTED_0099||coreVersion==D3D12DDI_SUPPORTED_0098||coreVersion==D3D12DDI_SUPPORTED_0097||coreVersion==D3D12DDI_SUPPORTED_0096||coreVersion==D3D12DDI_SUPPORTED_0095)&&
-                !device->transport.independentStencilSupported())))
+        if(SUCCEEDED(status)&&coreVersion==D3D12DDI_SUPPORTED_0100&&
+            (!samplerCoordinateShaderModel||!device->transport.samplerCoordinatesSupported()))
             status=DXGI_ERROR_UNSUPPORTED;
         if(SUCCEEDED(status)){
             UINT64 previous=0;
@@ -193,15 +189,13 @@ HRESULT APIENTRY supportedVersions(D3D12DDI_HADAPTER handle, UINT32 *count, UINT
     auto *adapter=static_cast<Adapter *>(handle.pDrvPrivate);
     if(!adapter||!count)return E_INVALIDARG;
     std::lock_guard<std::mutex> guard(adapter->queryMutex);
-    const bool independent=SUCCEEDED(adapter->queryTransport.open())&&adapter->queryTransport.independentStencilSupported();
-    const bool fan=independent&&adapter->queryTransport.triangleFanSupported();
-    const bool independentDevices=fan&&adapter->queryTransport.independentDevicesSupported();
-    const bool dynamicRaster=independentDevices&&adapter->queryTransport.dynamicRasterStateSupported();
-    const bool samplerCoordinates=dynamicRaster&&samplerCoordinateShaderModel&&adapter->queryTransport.samplerCoordinatesSupported();
+    const auto status=adapter->queryTransport.open();
+    if(FAILED(status))return status;
+    const bool samplerCoordinates=samplerCoordinateShaderModel&&adapter->queryTransport.samplerCoordinatesSupported();
     const bool interface102=samplerCoordinates&&adapter->queryTransport.interface102Supported();
     const bool interface107=interface102&&adapter->queryTransport.interface107Supported();
     const bool interface110=interface107&&adapter->queryTransport.interface110Supported();
-    const UINT32 availableBase=interface110?19u:interface107?16u:interface102?11u:samplerCoordinates?10u:dynamicRaster?8u:independentDevices?7u:fan?6u:independent?5u:3u;
+    const UINT32 availableBase=interface110?19u:interface107?16u:interface102?11u:samplerCoordinates?10u:8u;
 #if defined(D3D12DDI_BUILD_VERSION_0111)
     const bool interface111=interface110&&adapter->queryTransport.tightAlignmentSupported();
 #if defined(D3D12DDI_BUILD_VERSION_0118)
@@ -243,10 +237,11 @@ HRESULT APIENTRY supportedVersions(D3D12DDI_HADAPTER handle, UINT32 *count, UINT
     }
     if(interface102)versions[index++]=D3D12DDI_SUPPORTED_0102;
     if(samplerCoordinates){versions[index++]=D3D12DDI_SUPPORTED_0101;versions[index++]=D3D12DDI_SUPPORTED_0100;}
-    if(dynamicRaster)versions[index++]=D3D12DDI_SUPPORTED_0099;
-    if(independentDevices)versions[index++]=D3D12DDI_SUPPORTED_0098;
-    if(fan)versions[index++]=D3D12DDI_SUPPORTED_0097;
-    if(independent){versions[index++]=D3D12DDI_SUPPORTED_0096;versions[index++]=D3D12DDI_SUPPORTED_0095;}
+    versions[index++]=D3D12DDI_SUPPORTED_0099;
+    versions[index++]=D3D12DDI_SUPPORTED_0098;
+    versions[index++]=D3D12DDI_SUPPORTED_0097;
+    versions[index++]=D3D12DDI_SUPPORTED_0096;
+    versions[index++]=D3D12DDI_SUPPORTED_0095;
     versions[index++]=interfaceVersion;
     versions[index++]=D3D12DDI_SUPPORTED_0090;
     versions[index++]=D3D12DDI_SUPPORTED_0088;
@@ -268,13 +263,6 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
     auto *adapter = static_cast<Adapter *>(handle.pDrvPrivate);
     if (!adapter || !caps || !caps->pData)
         return E_INVALIDARG;
-    const auto projectionAvailable=[&]{
-        const auto &transport=adapter->queryTransport;
-        return transport.forcedRasterCoverageSupported()&&transport.rasterSamplePatternSupported()&&
-            transport.projectedWireframeSupported()&&transport.composedGeometryRasterSupported()&&
-            transport.aliasedGeometryRasterSupported()&&transport.sampleBroadcastSupported()&&
-            (transport.noOutputSampleCounts()&0xdu)==0xdu;
-    };
     const auto typedUavFormatsAvailable=[&]{
         if(adapter->typedUavFormatsKnown)return adapter->typedUavFormatsAvailable;
         constexpr DXGI_FORMAT required[]={
@@ -301,7 +289,7 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
     const auto pipelineLevel=[&]{
         std::lock_guard<std::mutex> guard(adapter->queryMutex);
         auto &transport=adapter->queryTransport;
-        if(FAILED(transport.open())||!projectionAvailable())return D3D12DDI_3DPIPELINELEVEL_11_0;
+        if(FAILED(transport.open())||!transport.projectedRasterizationSupported())return D3D12DDI_3DPIPELINELEVEL_11_0;
         if(!transport.sparseResidencySupported()||!transport.pointMipReductionSupported())return D3D12DDI_3DPIPELINELEVEL_11_1;
         bool unified=false,tiled=false;std::uint64_t maximum=0,features=0;
         constexpr auto required=NativeFeatureDxilShaders|NativeFeatureSparseResources|NativeFeatureSamplerReduction;
@@ -483,7 +471,7 @@ HRESULT getCapsImpl(D3D12DDI_HADAPTER handle, const D3D12DDIARG_GETCAPS *caps)
         if(!adapter->queryTransport.interface102Supported())return DXGI_ERROR_UNSUPPORTED;
         D3D12DDI_OPTIONS_DATA_0102 value{};
         value.SupportedSampleCountsWithNoOutputs=adapter->queryTransport.noOutputSampleCounts();
-        if(projectionAvailable())value.SupportedSampleCountsWithNoOutputs|=projectedRasterSamples;
+        if(adapter->queryTransport.projectedRasterizationSupported())value.SupportedSampleCountsWithNoOutputs|=projectedRasterSamples;
         value.MaxSamplerDescriptorHeapSize=adapter->queryTransport.samplerHeapCapacity();
         value.MaxSamplerDescriptorHeapSizeWithStaticSamplers=adapter->queryTransport.samplerHeapCapacity(true);
         value.MaxViewDescriptorHeapSize=D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
@@ -634,7 +622,7 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     if (!device)
         return;
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (FAILED(status)) {
         device->error(status);
         return;
@@ -675,9 +663,14 @@ void APIENTRY checkFormat(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT *sup
     if (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010) {
         if (nativeVideoFeatureVersion(*device))
             *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT | D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
+    } else if (hevcSurfaceChroma(format) != 1 && nativeVideoFeatureVersion(*device) &&
+               (device->nativeVideoFeatures & VideoCodecYuv420Processing)) {
+        *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
     }
     if ((format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010 || hevcSurfaceChroma(format) != 1) &&
         nativeDecodeFormat(*device, format)) *support |= D3D12DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+    if ((format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010 || hevcSurfaceChroma(format) != 1) &&
+        nativeEncodeFormat(*device, format)) *support |= D3D12DDI_FORMAT_SUPPORT_VIDEO_ENCODER;
     traceDdi("CheckFormat",format,*support);
 }
 
@@ -695,7 +688,7 @@ void APIENTRY checkMultisample(D3D12DDI_HDEVICE handle, DXGI_FORMAT format, UINT
         return;
     }
     FormatInfo info{};
-    const auto status = device->queryFormat(format, info);
+    const auto status = device->transport.queryFormatInfo(format, info);
     if (SUCCEEDED(status)){
         // UNKNOWN queries native attachment-less raster capability, not
         // a format record. Tiled resources require actual native layout
@@ -784,11 +777,15 @@ HRESULT APIENTRY extendedFeatureVersions(D3D12DDI_HDEVICE handle,D3D12DDI_FEATUR
     else if (feature == D3D12DDI_FEATURE_0021_SHADERCACHING) version = D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0;
     else if (feature == D3D12DDI_FEATURE_0020_VIDEO) version = nativeVideoFeatureVersion(*device);
     if (!version) return E_INVALIDARG;
+    const bool olderVideo = feature == D3D12DDI_FEATURE_0020_VIDEO &&
+        version > D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
+    const UINT size = olderVideo ? 2u : 1u;
     if(versions){
-        if(!*count)return E_INVALIDARG;
+        if(*count < size)return E_INVALIDARG;
         versions[0]=version;
+        if (olderVideo) versions[1]=D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
     }
-    *count=1;return S_OK;
+    *count=size;return S_OK;
 }
 
 HRESULT APIENTRY enableExtendedFeature(D3D12DDI_HDEVICE handle,D3D12DDI_FEATURE_0020 feature,UINT32 version)
@@ -798,7 +795,13 @@ HRESULT APIENTRY enableExtendedFeature(D3D12DDI_HDEVICE handle,D3D12DDI_FEATURE_
     if (!device) return E_INVALIDARG;
     if (feature == D3D12DDI_FEATURE_0043_RENDER_PASS && version == D3D12DDI_FEATURE_VERSION_RENDER_PASS_0053_0)
         return S_OK;
-    if (feature == D3D12DDI_FEATURE_0020_VIDEO && version && version == nativeVideoFeatureVersion(*device)) return S_OK;
+    if (feature == D3D12DDI_FEATURE_0020_VIDEO) {
+        const UINT native = nativeVideoFeatureVersion(*device);
+        if (native && (version == native || version == D3D12DDI_FEATURE_VERSION_VIDEO_0094_0)) {
+            device->enabledVideoVersion = version;
+            return S_OK;
+        }
+    }
     if(feature==D3D12DDI_FEATURE_0021_SHADERCACHING&&version==D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0){
         std::lock_guard<std::mutex> lock(device->shaderCacheMutex);
         device->shaderCacheEnabled=true;
@@ -884,12 +887,7 @@ HRESULT fillTableImpl(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, void *
         setUnavailable(table.pfnCreateVideoExtensionCommand);
         setUnavailable(table.pfnDestroyVideoExtensionCommand);
         setUnavailable(table.pfnExecuteDeviceVideoExtensionCommand);
-        setUnavailable(table.pfnCalcPrivateVideoEncoderSize);
-        setUnavailable(table.pfnCreateVideoEncoder);
-        setUnavailable(table.pfnDestroyVideoEncoder);
-        setUnavailable(table.pfnCalcPrivateVideoEncoderHeapSize);
-        setUnavailable(table.pfnCreateVideoEncoderHeap);
-        setUnavailable(table.pfnDestroyVideoEncoderHeap);
+        installEncoder(table);
         return publish(out, bytes, table);
     }
     case D3D12DDI_TABLE_TYPE_0022_COMMAND_QUEUE_VIDEO_DECODE:
@@ -921,9 +919,13 @@ HRESULT fillTableImpl(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, void *
         unavailableVideoExtensions(table);
         setUnavailable(table.pfnEstimateMotion);
         setUnavailable(table.pfnResolveVideoMotionVectorHeap);
-        setUnavailable(table.pfnResolveEncoderOutputMetadata);
-        setUnavailable(table.pfnEncodeFrame);
-        return publish(out, bytes, table);
+        installEncoder(table);
+        const auto status = publish(out, bytes, table);
+        if (SUCCEEDED(status)) {
+            std::lock_guard<std::mutex> guard(adapter->tables->mutex);
+            adapter->tables->videoEncodeList = runtime;
+        }
+        return status;
     }
     case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D: {
         if (index >= adapter->tables->commandLists.size())
@@ -977,14 +979,20 @@ const D3D12DDI_ADAPTERFUNCS adapterFunctions{
 } // namespace
 } // namespace asb::ddi
 
+#if defined(_WIN32)
 BOOL WINAPI DllMain(HINSTANCE,DWORD reason,LPVOID)
 {
     if(reason==DLL_PROCESS_ATTACH)TraceLoggingRegister(umdDiagnostics);
     else if(reason==DLL_PROCESS_DETACH)TraceLoggingUnregister(umdDiagnostics);
     return TRUE;
 }
+#endif
 
-extern "C" HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *args)
+extern "C"
+#if defined(__linux__)
+__attribute__((visibility("default")))
+#endif
+HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *args)
 {
     asb::traceDdi("OpenAdapter12.enter");
     if (!args || !args->pAdapterFuncs || !args->pAdapterCallbacks || !args->hRTAdapter.handle) {

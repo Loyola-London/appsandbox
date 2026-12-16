@@ -9,6 +9,16 @@
 
 namespace asb {
 
+static uint64_t loadCompletionValue(const uint64_t *value)
+{
+#if defined(_WIN32)
+    return static_cast<uint64_t>(_InterlockedCompareExchange64(
+        reinterpret_cast<volatile LONG64 *>(const_cast<uint64_t *>(value)),0,0));
+#else
+    return __atomic_load_n(value, __ATOMIC_SEQ_CST);
+#endif
+}
+
 HRESULT GpuPvTransport::call(DeviceOperation operation, const std::uint64_t (&args)[8],
                              const void *input, UINT bytes, DeviceReply &reply)
 {
@@ -32,6 +42,7 @@ HRESULT GpuPvTransport::open()
     if (FAILED(status))
         return status;
     std::uint64_t args[8] = {GetCurrentProcessId()};
+#if defined(_WIN32)
     std::wstring executable(32768,L'\0');
     const auto length=GetModuleFileNameW(nullptr,executable.data(),static_cast<DWORD>(executable.size()));
     if(length&&length<executable.size()){
@@ -43,17 +54,32 @@ HRESULT GpuPvTransport::open()
             encoded.data(),static_cast<int>(encoded.size()),nullptr,nullptr))
             std::memcpy(args+1,encoded.data(),encoded.size());
     }
+#else
+    std::array<char, 32768> executable{};
+    const auto length = readlink("/proc/self/exe", executable.data(), executable.size() - 1);
+    if (length > 0 && static_cast<size_t>(length) < executable.size() - 1) {
+        const char *name = strrchr(executable.data(), '/');
+        name = name ? name + 1 : executable.data();
+        if (strlen(name) < DeviceApplicationNameBytes)
+            std::memcpy(args + 1, name, strlen(name) + 1);
+    }
+#endif
     DeviceReply reply{};
     status = call(DeviceOperation::CreateDevice, args, nullptr, 0, reply);
     if (SUCCEEDED(status)) {
         if (!reply.values[0])
             return E_UNEXPECTED;
+        if ((reply.values[1]&RequiredTransportFeatures)!=RequiredTransportFeatures ||
+            (reply.values[5]&RequiredExtendedTransportFeatures)!=RequiredExtendedTransportFeatures)
+            return DXGI_ERROR_UNSUPPORTED;
         device_ = reply.values[0];
+        linearLayouts_.fill({});
         transportFeatures_ = reply.values[1];
         extendedTransportFeatures_ = reply.values[5];
-        MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
-        if(GlobalMemoryStatusEx(&memory))
-            shaderObjectBudget_=static_cast<std::size_t>(std::min<std::uint64_t>(memory.ullTotalPhys/32,memory.ullAvailPhys/8));
+#if !defined(_WIN32)
+        extendedTransportFeatures_ &= ~ExtendedTransportFeatureSystemMemory;
+#endif
+        shaderObjectBudget_=shaderMemoryBudget();
         if((transportFeatures_&TransportFeatureLargeSamplerHeaps)&&reply.values[2]>=4000&&
             reply.values[2]<=UINT32_MAX/(directSamplerMetadataRegister+1)&&reply.values[3]>=2048&&reply.values[3]<=reply.values[2]){
             samplerHeapCapacity_=static_cast<std::uint32_t>(reply.values[2]);
@@ -76,15 +102,13 @@ HRESULT GpuPvTransport::open()
 HRESULT GpuPvTransport::createQueue(std::uint64_t &queue,MappedBuffer &completion)
 {
     queue = 0;
-    if(transportFeatures_&TransportFeatureSharedQueueCompletion){
-        const auto status=createMappedBuffer(sizeof(QueueCompletionWire),completion);
-        if(FAILED(status)&&status!=E_OUTOFMEMORY&&status!=DXGI_ERROR_UNSUPPORTED)return status;
-        if(SUCCEEDED(status)){
-            if(reinterpret_cast<std::uintptr_t>(completion.allocation.cpu)%alignof(QueueCompletionWire)){
-                const auto released=releaseMappedBuffer(completion);
-                if(FAILED(released))return released;
-            }else std::memset(completion.allocation.cpu,0,sizeof(QueueCompletionWire));
-        }
+    const auto mappedStatus=createMappedBuffer(sizeof(QueueCompletionWire),completion);
+    if(FAILED(mappedStatus)&&mappedStatus!=E_OUTOFMEMORY&&mappedStatus!=DXGI_ERROR_UNSUPPORTED)return mappedStatus;
+    if(SUCCEEDED(mappedStatus)){
+        if(reinterpret_cast<std::uintptr_t>(completion.allocation.cpu)%alignof(QueueCompletionWire)){
+            const auto released=releaseMappedBuffer(completion);
+            if(FAILED(released))return released;
+        }else std::memset(completion.allocation.cpu,0,sizeof(QueueCompletionWire));
     }
     const std::uint64_t args[8] = {device_,completion.object};
     DeviceReply reply{};
@@ -113,14 +137,14 @@ HRESULT GpuPvTransport::createMappedBuffer(std::uint64_t length, MappedBuffer &b
 {
     if (!device_ || buffer.object || buffer.allocation.allocation || !length ||
         (externalHeap && (!alignGpuAddress || !externalHeapSupported())) ||
-        (writeCombine && (!alignGpuAddress || !writeCombineMappingSupported())))
+        (writeCombine && !alignGpuAddress))
         return E_INVALIDARG;
     AsbD3DReply reply{};
     const auto allocate=[&]{return transport_.create_shared_allocation(device_, length,
         ASB_D3D_BUFFER_CPU_READ_WRITE, &buffer.allocation, &reply, alignGpuAddress, alignGpuAddress,
-        nullptr, 0, 0, 0, externalHeap,writeCombine);};
+        externalHeap,writeCombine);};
     auto status = allocate();
-    if(status==E_OUTOFMEMORY&&(transportFeatures_&TransportFeatureMappedRetirement)){
+    if(status==E_OUTOFMEMORY){
         bool reclaimed=false;
         const auto collected=collectMappedRetirements(reclaimed);
         if(FAILED(collected))return collected;
@@ -174,7 +198,7 @@ HRESULT GpuPvTransport::releaseMappedBuffer(MappedBuffer &buffer)
         status = release(buffer.sparseHeap);
         buffer.sparseHeap = 0;
     }
-    if(buffer.object&&buffer.allocation.arena&&(transportFeatures_&TransportFeatureMappedRetirement)){
+    if(buffer.object&&buffer.allocation.arena){
         std::size_t examined=0;bool reclaimed=false;
         const auto batchStatus=retireMappedBatch(&buffer,examined,reclaimed);
         if(!buffer.object)return batchStatus;
@@ -280,11 +304,15 @@ static void nativeAllocationTicket(AsbStandardSurface *allocation,std::uint64_t 
     allocation->epoch=epoch;
 }
 
-HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std::uint64_t &texture)
+HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std::uint64_t &texture, AsbStandardSurface *nativeAllocation)
 {
     if(samplerFeedbackFormat(description.format)&&!samplerFeedbackSupported())return DXGI_ERROR_UNSUPPORTED;
     texture = 0;
-    const std::uint64_t args[8] = {device_};
+    if(nativeAllocation){
+        *nativeAllocation={};
+        if(!nativeTextureSupported())return DXGI_ERROR_UNSUPPORTED;
+    }
+    const std::uint64_t args[8] = {device_,0,0,0,0,0,0,nativeAllocation?1u:0u};
     DeviceReply reply{};
     const auto allocate = [&] {
         const auto status = call(DeviceOperation::CreateTexture, args, &description,
@@ -296,8 +324,7 @@ HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std
         std::uint64_t releasedArenaBytes = 0;
         bool reclaimed = false;
         HRESULT collected = S_OK;
-        if (transportFeatures_ & TransportFeatureMappedRetirement)
-            collected = collectMappedRetirements(reclaimed, &releasedArenaBytes);
+        collected = collectMappedRetirements(reclaimed, &releasedArenaBytes);
         if (SUCCEEDED(collected))
             collected = transport_.trim_shared_buffer_arenas(releasedArenaBytes);
         if (FAILED(collected))
@@ -306,8 +333,20 @@ HRESULT GpuPvTransport::createTexture(const TextureDescription &description, std
             status = allocate();
         traceDdi("CreateTexture.reclaimArenas", releasedArenaBytes, description.format, status);
     }
-    if (SUCCEEDED(status))
+    if (SUCCEEDED(status)){
         texture = reply.values[0];
+        if(nativeAllocation){
+            if(!reply.values[1])return E_UNEXPECTED;
+            AsbNativeTextureDescription ticket{};
+            ticket.magic=ASB_STANDARD_SURFACE_MAGIC;ticket.version=ASB_STANDARD_SURFACE_VERSION;
+            ticket.kind=ASB_SURFACE_KIND_NATIVE_TEXTURE;ticket.width=static_cast<UINT>(description.width);
+            ticket.height=description.height;ticket.format=description.format;
+            ticket.subresources=UINT(description.depthOrArraySize)<<16|description.mipLevels;
+            ticket.bytes=reply.values[1];ticket.resource_key=texture;ticket.flags=ASB_SURFACE_NATIVE_ALLOCATION;
+            ticket.resource_flags=description.flags;ticket.epoch=transport_.epoch();
+            std::memcpy(nativeAllocation,&ticket,sizeof(ticket));
+        }
+    }
     return status;
 }
 
@@ -326,10 +365,35 @@ HRESULT GpuPvTransport::queryLinearTextureLayout(const TextureDescription &descr
 {
     if(samplerFeedbackFormat(description.format)&&!samplerFeedbackSupported())return DXGI_ERROR_UNSUPPORTED;
     layout={};
+    const bool reusable=device_&&description.format<linearLayouts_.size()&&!rowPitch&&!imagePitch&&
+        description.dimension>=D3D12_RESOURCE_DIMENSION_TEXTURE1D&&description.dimension<=D3D12_RESOURCE_DIMENSION_TEXTURE3D&&
+        !description.layout&&!description.flags&&!description.castableCount;
+    if(reusable){
+        LinearTextureLayout cached{};
+        {
+            std::lock_guard<std::mutex> guard(formatMutex_);
+            cached=linearLayouts_[description.format];
+        }
+        LinearSubresourceLayout first{};
+        std::uint64_t bytes=0;
+        if(cached.bytes&&describeLinearTexture(description,cached,0,first,bytes)&&bytes<=cached.bytes){
+            const auto status=transport_.connection_status();
+            if(FAILED(status))return status;
+            layout=cached;
+            layout.bytes=bytes;
+            return S_OK;
+        }
+    }
     const std::uint64_t args[8]={device_,rowPitch,imagePitch}; DeviceReply reply{};
     const auto status=call(DeviceOperation::QueryLinearTextureLayout,args,&description,textureDescriptionWireBytes(description),reply);
     if(FAILED(status))return status;
-    return decodeLinearLayout(description,reply,3,layout)?S_OK:E_UNEXPECTED;
+    if(!decodeLinearLayout(description,reply,3,layout))return E_UNEXPECTED;
+    if(reusable&&!layout.fixedRowPitch&&!layout.fixedImagePitch){
+        std::lock_guard<std::mutex> guard(formatMutex_);
+        auto &cached=linearLayouts_[description.format];
+        if(layout.bytes>cached.bytes)cached=layout;
+    }
+    return S_OK;
 }
 
 HRESULT GpuPvTransport::createLinearTexture(ObjectId buffer,UINT64 offset,
@@ -379,6 +443,8 @@ HRESULT GpuPvTransport::createSampler(const D3D12_SAMPLER_DESC &description,UINT
 HRESULT GpuPvTransport::importSurface(const AsbStandardSurface &surface, ObjectId &texture)
 {
     texture = 0;
+    if(surface.kind==ASB_SURFACE_KIND_NATIVE_TEXTURE)
+        return nativeTextureSupported()?importNativeHeap(surface,texture):DXGI_ERROR_UNSUPPORTED;
     const std::uint64_t args[8] = {device_};
     AsbD3DReply result{};
     const auto status = transport_.call(ASB_D3D_OPEN_PRIMARY_SURFACE, args, &surface, sizeof(surface), &result);
@@ -521,13 +587,21 @@ HRESULT GpuPvTransport::queryDeviceInfo(bool &unified, std::uint64_t &maxBufferL
 
 HRESULT GpuPvTransport::queryFormatInfo(std::uint32_t format, FormatInfo &info)
 {
-    const std::uint64_t args[8] = {device_, format};
-    DeviceReply reply{};
-    const auto status = call(DeviceOperation::QueryFormatInfo, args, nullptr, 0, reply);
-    if (SUCCEEDED(status))
-        info = {reply.values[0], reply.values[1], reply.values[2],
-            static_cast<std::uint32_t>(reply.values[3]), static_cast<std::uint32_t>(reply.values[4]),
-            static_cast<std::uint32_t>(reply.values[5]),reply.values[6]};
+    const auto query = [&]() {
+        const std::uint64_t args[8] = {device_, format};
+        DeviceReply reply{};
+        const auto status = call(DeviceOperation::QueryFormatInfo, args, nullptr, 0, reply);
+        if (SUCCEEDED(status))
+            info = {reply.values[0], reply.values[1], reply.values[2],
+                static_cast<std::uint32_t>(reply.values[3]), static_cast<std::uint32_t>(reply.values[4]),
+                static_cast<std::uint32_t>(reply.values[5]),reply.values[6],static_cast<std::uint32_t>(reply.values[7])};
+        return status;
+    };
+    if (format >= formatCache_.size()) return query();
+    std::lock_guard<std::mutex> guard(formatMutex_);
+    if (cachedFormats_[format]) { info = formatCache_[format]; return S_OK; }
+    const auto status = query();
+    if (SUCCEEDED(status)) { formatCache_[format] = info; cachedFormats_.set(format); }
     return status;
 }
 
@@ -547,7 +621,7 @@ HRESULT GpuPvTransport::createRootSignature(const void *description, UINT bytes,
             (samplerFeedbackSupported()?(DescriptorMetadataViews|DescriptorMetadataSamplers|DescriptorMetadataFeedback):0u)|
             (viewInstancingSupported()?DescriptorMetadataViewRouting:0u)|
             (atomic64Supported()?DescriptorMetadataAtomic64:0u)|
-            (streamOutputInstancesSupported()?DescriptorMetadataStreamOutputInstances:0u)|
+            DescriptorMetadataStreamOutputInstances|
             (writableMultisampleSupported()?DescriptorMetadataWritableMultisample:0u)|
             (rayLocalMetadataSupported()?DescriptorMetadataRayLocal:0u) : 0u;
     const std::uint64_t args[8] = {device_,metadata,(transportFeatures_&TransportFeatureLargeSamplerHeaps)?samplerHeapCapacity_:0u};
@@ -566,7 +640,7 @@ HRESULT GpuPvTransport::createStateObject(const void *description,UINT bytes,Obj
     DeviceReply reply{};
     HRESULT status;
     if(bytes>ASB_GPU_RPC_DATA_CAP){
-        if(!description||!stateObjectRangesSupported()||bytes>ASB_D3D_BUFFER_MAX_BYTES)return E_INVALIDARG;
+        if(!description||bytes>ASB_D3D_BUFFER_MAX_BYTES)return E_INVALIDARG;
         MappedBuffer transfer{};
         status=createMappedBuffer(bytes,transfer);
         if(FAILED(status))return status;
@@ -695,11 +769,21 @@ HRESULT GpuPvTransport::createShader(ShaderStage stage, const void *dxil, UINT b
                     traceDdi("ShaderNormalClassificationVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
                 if(flags&ddi::NativeMeshOutputRows)
                     traceDdi("ShaderMeshOutputRowsVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
+                if(flags&ddi::NativeEarlyDepthOutputs)
+                    traceDdi("ShaderEarlyDepthOutputVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
+                if(flags&ddi::NativeDiscardedUav)
+                    traceDdi("ShaderDiscardedUavVariant",static_cast<UINT>(stage),nativeBytes,S_OK);
             }else if(flags&ddi::NativeNormalClassification){
                 traceDdi("ShaderNormalClassificationVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
                 return E_NOTIMPL;
             }else if(flags&ddi::NativeMeshOutputRows){
                 traceDdi("ShaderMeshOutputRowsVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
+                return E_NOTIMPL;
+            }else if(flags&ddi::NativeEarlyDepthOutputs){
+                traceDdi("ShaderEarlyDepthOutputVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
+                return E_NOTIMPL;
+            }else if(flags&ddi::NativeDiscardedUav){
+                traceDdi("ShaderDiscardedUavVariant",static_cast<UINT>(stage),bytes,E_NOTIMPL);
                 return E_NOTIMPL;
             }
         }catch(const std::bad_alloc &){
@@ -725,7 +809,7 @@ HRESULT GpuPvTransport::createShader(ShaderStage stage, const void *dxil, UINT b
                 UINT flags=0;bool valid=false;
                 if(ddi::shaderNativeLegalizationVariant(visibilityQuery->data(),static_cast<UINT>(visibilityQuery->size()),stage,queryLegalized,flags,&valid))
                     visibilityQuery=&queryLegalized;
-                else if(flags&ddi::NativeNormalClassification)return E_NOTIMPL;
+                else if(flags&(ddi::NativeNormalClassification|ddi::NativeEarlyDepthOutputs|ddi::NativeDiscardedUav))return E_NOTIMPL;
                 inputReusable&=valid;
                 bool deviceLock=false;
                 if(atomic64Supported()){
@@ -796,8 +880,8 @@ HRESULT GpuPvTransport::publishShaderObject(ShaderStage stage,const void *native
             UINT flags=0;
             if(visibilityQuery){variant=*visibilityQuery;flags=QueryVariantLogicalVisibility;}
             if(visibilityQuery||ddi::shaderQueryVariant(nativeDxil,nativeBytes,stage,variant,flags,afterCoverage,capturePosition,
-                (transportFeatures_&TransportFeatureIndexedStatistics)!=0,meshStatisticsCaptureSupported(),geometryStatisticsCaptureSupported(),
-                meshCullStatisticsCaptureSupported())){
+                true,meshStatisticsCaptureSupported(),geometryStatisticsCaptureSupported(),
+                meshCullStatisticsCaptureSupported(),geometryClipStatisticsSupported())){
                 const std::uint64_t variantArgs[8]={device_,shader,flags};
                 DeviceReply variantReply{};
                 const auto variantStatus=call(DeviceOperation::SetShaderQueryVariant,variantArgs,variant.data(),
@@ -839,47 +923,47 @@ HRESULT GpuPvTransport::registerDescriptorHeap(ObjectId buffer, UINT type, UINT 
             (compactSparse?DescriptorHeapCompactSparse:0u),0};
         return call(DeviceOperation::RegisterDescriptorHeap,args,&backing,sizeof(backing),reply);
     }
-    const SparseDescriptorBackingWire backing{sparseCompanion};
-    return call(DeviceOperation::RegisterDescriptorHeap,args,compactSparse?&backing:nullptr,
-        compactSparse?sizeof(backing):0,reply);
-}
-
-HRESULT GpuPvTransport::publishTypedBufferViews(ObjectId buffer,UINT first,const ViewDescription *views,UINT count)
-{
-    if(!device_||!buffer||!views||!count||count>ASB_GPU_RPC_DATA_CAP/sizeof(ViewDescription))return E_INVALIDARG;
-    const std::uint64_t args[8]={device_,buffer,first,count};DeviceReply reply{};
-    return call(DeviceOperation::PublishTypedBufferViews,args,views,count*sizeof(ViewDescription),reply);
+    if(compactSparse||sparseCompanion)return E_INVALIDARG;
+    return call(DeviceOperation::RegisterDescriptorHeap,args,nullptr,0,reply);
 }
 
 HRESULT GpuPvTransport::publishTypedViewRanges(const void *bytes,UINT count)
 {
-    if(!device_||!typedViewRangesSupported()||!bytes||!count||count>ASB_GPU_RPC_DATA_CAP)return E_INVALIDARG;
+    if(!device_||!bytes||!count||count>ASB_GPU_RPC_DATA_CAP)return E_INVALIDARG;
     const std::uint64_t args[8]={device_,0,0,0,1};DeviceReply reply{};
     return call(DeviceOperation::PublishTypedBufferViews,args,bytes,count,reply);
 }
 
-HRESULT GpuPvTransport::setGraphicsPatchVariant(ObjectId pipeline,ObjectId hull,std::uint32_t inputCount,
+HRESULT GpuPvTransport::setGraphicsTopologyVariant(ObjectId pipeline,ObjectId variant,GraphicsTopologyVariant kind,std::uint32_t inputCount,
     const ObjectId *viewHulls,std::uint32_t viewCount)
 {
-    if(!patchTopologySupported()||!pipeline||!inputCount||inputCount>32||
-        (viewCount?(!viewInstancingSupported()||!viewHulls||viewCount>MaxViewInstances||hull):(!hull||viewHulls)))
+    if(!pipeline)return E_INVALIDARG;
+    if(kind==GraphicsTopologyVariant::VertexAdjacency){
+        if(!variant||inputCount||viewHulls||viewCount)return E_INVALIDARG;
+    }else if(kind!=GraphicsTopologyVariant::HullInputCount||!inputCount||inputCount>32||
+        (viewCount?(!viewInstancingSupported()||!viewHulls||viewCount>MaxViewInstances||variant):(!variant||viewHulls)))
         return E_INVALIDARG;
-    const std::uint64_t args[8]={device_,pipeline,hull,inputCount};DeviceReply reply{};
-    return call(DeviceOperation::SetGraphicsPatchVariant,args,viewHulls,viewCount*sizeof(ObjectId),reply);
+    const std::uint64_t args[8]={device_,pipeline,variant,inputCount,static_cast<std::uint32_t>(kind)};DeviceReply reply{};
+    return call(DeviceOperation::SetGraphicsTopologyVariant,args,viewHulls,viewCount*sizeof(ObjectId),reply);
 }
 
 HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription &description, ObjectId &pipeline,ObjectId guardVertex,
     ObjectId compactGeometry,const ShaderOutputWire *marker,ObjectId compactVertex,ObjectId fixedDepthBiasFragment,const RasterReplayWire *replay,UINT streamCaptureVertices,ObjectId statisticsGeometry,ObjectId statisticsDomain)
 {
     pipeline = 0;
-    if((description.depth.readMask>0xffu||description.depth.writeMask>0xffu)&&!independentStencilSupported())
-        return DXGI_ERROR_UNSUPPORTED;
-    if(streamCaptureVertices?(!compactGeometry||marker||compactVertex||!streamOutputCaptureSupported()):
-        (compactGeometry&&(!marker||!tessellationSOCompactionSupported())))return E_INVALIDARG;
-    if(compactVertex&&(!compactGeometry||!streamOutputInstancesSupported()))return E_INVALIDARG;
-    if(fixedDepthBiasFragment&&!fixedDepthBiasSupported())return E_INVALIDARG;
+    const bool rasterized=description.streamOutput.rasterizedStream!=UINT32_MAX;
+    if(description.streamOutput.wide()&&(!(extendedTransportFeatures_&ExtendedTransportFeatureWideStreamOutput)||
+        (!streamCaptureVertices&&!(usesDomainStreamCapture(description)&&domainStreamCaptureSupported()))))return DXGI_ERROR_UNSUPPORTED;
+    if(streamCaptureVertices?(!compactGeometry||marker||!streamOutputCaptureSupported(rasterized)||
+        (rasterized?!compactVertex:compactVertex&&!instancedStreamOutputCaptureSupported())):
+        (compactGeometry&&!marker))return E_INVALIDARG;
+    if(compactVertex&&!compactGeometry)return E_INVALIDARG;
     if(statisticsGeometry&&(!tessellationStatisticsCaptureSupported()||!description.hull||!description.domain||description.geometry||description.streamOutput.count))return E_INVALIDARG;
     if(statisticsDomain&&!statisticsGeometry)return E_INVALIDARG;
+    if((description.pipelineFlags&NativeFramebufferLogic)&&!framebufferLogicSupported())return DXGI_ERROR_UNSUPPORTED;
+    if((description.pipelineFlags&NativeVertexRasterDisabled)&&!vertexRasterDisabledSupported())return DXGI_ERROR_UNSUPPORTED;
+    if((description.pipelineFlags&NativeSyntheticPixel)&&!(description.pipelineFlags&NativeConservativeRaster)&&
+        !maskedDepthFragmentSupported())return DXGI_ERROR_UNSUPPORTED;
     if((description.pipelineFlags&NativeLineExpansion)&&!lineExpansionSupported())return DXGI_ERROR_UNSUPPORTED;
     if((description.pipelineFlags&NativeForcedRasterCoverage)&&!forcedRasterCoverageSupported())return DXGI_ERROR_UNSUPPORTED;
     const bool conservativeBroadcast=(description.pipelineFlags&(NativeConservativeRaster|NativeSampleBroadcast))==
@@ -905,14 +989,13 @@ HRESULT GpuPvTransport::createGraphicsPipeline(const GraphicsPipelineDescription
     const std::uint64_t args[8] = {device_,compactGeometry,marker?(std::uint64_t(marker->reg)<<32)|marker->mask:0,compactVertex,fixedDepthBiasFragment,streamCaptureVertices,statisticsGeometry,statisticsDomain};
     DeviceReply reply{};
     const bool extended=description.pipelineFlags||description.floatDepthBias;
-    if(extended&&!dynamicRasterStateSupported())return DXGI_ERROR_UNSUPPORTED;
     const GuardBandPipelineWire guard{description,guardVertex};
     const bool alternate=guardVertex&&guardBandPipelineSupported();
     RasterReplayPipelineWire replayRequest{};
     if(replay){replayRequest.description=description;replayRequest.replay=*replay;}
     const auto result = call(DeviceOperation::CreateGraphicsPipeline, args,
         replay?static_cast<const void *>(&replayRequest):alternate?static_cast<const void *>(&guard):static_cast<const void *>(&description),
-        static_cast<UINT>(replay?sizeof(replayRequest):alternate?sizeof(guard):extended?sizeof(description):legacyGraphicsPipelineBytes), reply);
+        static_cast<UINT>(replay?sizeof(replayRequest):alternate?sizeof(guard):extended?sizeof(description):compactGraphicsPipelineBytes), reply);
     if (SUCCEEDED(result))
         pipeline = reply.values[0];
     return SUCCEEDED(result) && !pipeline ? E_UNEXPECTED : result;
@@ -955,16 +1038,18 @@ HRESULT GpuPvTransport::createSparseResource(const TextureDescription &descripti
         if(!id||!totalTiles)return E_UNEXPECTED;
     }return status;
 }
-HRESULT GpuPvTransport::updateSparseMappings(ObjectId queue,ObjectId resource,ObjectId heap,const void *data,UINT bytes)
+HRESULT GpuPvTransport::submitSparseMappings(ObjectId queue,ObjectId resource,ObjectId heap,const void *data,UINT bytes,UINT64 *completion)
 {
     const std::uint64_t args[8]={queue,resource,heap};DeviceReply reply{};
     const auto status=call(DeviceOperation::UpdateSparseMappings,args,data,bytes,reply);
+    if(SUCCEEDED(status)&&reply.values[0]&&completion)*completion=reply.values[0];
     return SUCCEEDED(status)&&!reply.values[0]?E_UNEXPECTED:status;
 }
-HRESULT GpuPvTransport::copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &copy)
+HRESULT GpuPvTransport::copySparseMappings(ObjectId queue,ObjectId destination,ObjectId source,const TileMappingCopy &copy,UINT64 *completion)
 {
     const std::uint64_t args[8]={queue,destination,source};DeviceReply reply{};
     const auto status=call(DeviceOperation::CopySparseMappings,args,&copy,sizeof(copy),reply);
+    if(SUCCEEDED(status)&&reply.values[0]&&completion)*completion=reply.values[0];
     return SUCCEEDED(status)&&!reply.values[0]?E_UNEXPECTED:status;
 }
 HRESULT GpuPvTransport::reclaimObject(ObjectId object,bool &discarded)
@@ -973,11 +1058,15 @@ HRESULT GpuPvTransport::reclaimObject(ObjectId object,bool &discarded)
     const auto status=call(DeviceOperation::ReclaimObject,args,nullptr,0,reply);
     if(SUCCEEDED(status))discarded=reply.values[0]!=0;return status;
 }
-HRESULT GpuPvTransport::queryObjectResidency(ObjectId object,UINT &value)
+HRESULT GpuPvTransport::queryObjectResidency(ObjectId object,UINT &value,bool *sparseMapped)
 {
-    const std::uint64_t args[8]={device_,object};DeviceReply reply{};
+    const std::uint64_t args[8]={device_,object,sparseMapped?1u:0u};DeviceReply reply{};
     const auto status=call(DeviceOperation::QueryObjectResidency,args,nullptr,0,reply);
-    if(SUCCEEDED(status))value=static_cast<UINT>(reply.values[0]);return status;
+    if(SUCCEEDED(status)){
+        value=static_cast<UINT>(reply.values[0]);
+        if(sparseMapped)*sparseMapped=reply.values[1]!=2;
+    }
+    return status;
 }
 HRESULT GpuPvTransport::setObjectPriority(ObjectId object,UINT priority)
 {
@@ -1005,17 +1094,14 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
 {
     recording = 0;
     const auto &chunks=stream.chunks();
-    const bool rangeTransport=(transportFeatures_&TransportFeatureRecordingRanges)!=0;
     std::size_t first=chunks.size(),last=chunks.size();
     std::size_t total=0;
     for(std::size_t i=0;i<chunks.size();++i){
-        if (!rangeTransport&&chunks[i].used>ASB_GPU_RPC_DATA_CAP)
-            return DXGI_ERROR_UNSUPPORTED;
         if(chunks[i].used>SIZE_MAX-total)return E_OUTOFMEMORY;
         total+=chunks[i].used;
         if(chunks[i].used){if(first==chunks.size())first=i;last=i;}
     }
-    if(rangeTransport&&total>ASB_GPU_RPC_DATA_CAP&&total<=ASB_D3D_BUFFER_MAX_BYTES){
+    if(total>ASB_GPU_RPC_DATA_CAP&&total<=ASB_D3D_BUFFER_MAX_BYTES){
         MappedBuffer transfer{};
         auto status=createMappedBuffer(total,transfer);
         if(SUCCEEDED(status)){
@@ -1037,9 +1123,8 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
         }
         if(status!=E_OUTOFMEMORY&&status!=DXGI_ERROR_UNSUPPORTED)return status;
     }
-    const bool inlinePayload=(transportFeatures_&TransportFeatureInlineRecording)!=0;
-    const auto *initial=inlinePayload&&first<chunks.size()&&chunks[first].used<=ASB_GPU_RPC_DATA_CAP?&chunks[first]:nullptr;
-    const bool closed=inlinePayload&&(first==chunks.size()||(first==last&&initial));
+    const auto *initial=first<chunks.size()&&chunks[first].used<=ASB_GPU_RPC_DATA_CAP?&chunks[first]:nullptr;
+    const bool closed=first==chunks.size()||(first==last&&initial);
     const std::uint64_t create[8] = {device_,closed?1u:0u};
     DeviceReply reply{};
     HRESULT status = call(DeviceOperation::CreateRecording, create,
@@ -1050,7 +1135,7 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
     if (!id)
         return E_UNEXPECTED;
     if(closed){recording=id;return S_OK;}
-    const auto *final=inlinePayload&&last<chunks.size()&&chunks[last].used<=ASB_GPU_RPC_DATA_CAP?&chunks[last]:nullptr;
+    const auto *final=last<chunks.size()&&chunks[last].used<=ASB_GPU_RPC_DATA_CAP?&chunks[last]:nullptr;
     const std::uint64_t args[8] = {id};
     for(std::size_t i=first;i<chunks.size();++i){
         const auto &chunk=chunks[i];
@@ -1083,31 +1168,43 @@ HRESULT GpuPvTransport::publishRecording(const CommandStream &stream,
     return S_OK;
 }
 
-HRESULT GpuPvTransport::execute(std::uint64_t queue, const std::uint64_t *recordings,
-                                UINT count, std::uint64_t &completion)
+HRESULT GpuPvTransport::submitRecordings(ObjectId queue, const Recording *recordings,
+    UINT count, std::uint64_t &completion)
 {
     completion = 0;
-    if (count > ASB_GPU_RPC_DATA_CAP / sizeof(std::uint64_t) || (count && !recordings))
-        return E_INVALIDARG;
+    if (count > ASB_GPU_RPC_DATA_CAP / sizeof(ObjectId) || (count && !recordings)) return E_INVALIDARG;
+    if (count) {
+        const auto status = executeInline(queue, recordings, count, completion);
+        if (status != S_FALSE) return status;
+    }
+    std::vector<ObjectId> ids;
+    if (count > 1) ids.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        auto &entry = recordings[i];
+        if (!entry.remote) {
+            const auto status = publishRecording(entry.stream, entry.remote);
+            if (FAILED(status)) return status;
+        }
+        if (count > 1) ids.push_back(entry.remote);
+    }
     const std::uint64_t args[8] = {queue};
     DeviceReply reply{};
-    const HRESULT status = call(DeviceOperation::ExecuteRecordings, args, recordings,
-                                 static_cast<UINT>(count * sizeof(std::uint64_t)), reply);
-    if (SUCCEEDED(status))
-        completion = reply.values[0];
-    return SUCCEEDED(status) && !completion ? E_UNEXPECTED : status;
+    const auto status = call(DeviceOperation::ExecuteRecordings, args, count == 1 ? &recordings->remote : ids.data(),
+        static_cast<UINT>(count * sizeof(ObjectId)), reply);
+    if (FAILED(status)) return status;
+    completion = reply.values[0];
+    return completion ? S_OK : E_UNEXPECTED;
 }
 
-HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *recordings,UINT count,std::uint64_t &completion)
+HRESULT GpuPvTransport::executeInline(ObjectId queue,const Recording *recordings,UINT count,std::uint64_t &completion)
 {
     completion=0;
-    if(!inlineExecutionSupported()||count>ASB_GPU_RPC_DATA_CAP/sizeof(ExecuteRecordingWire))return S_FALSE;
+    if(count>ASB_GPU_RPC_DATA_CAP/sizeof(ExecuteRecordingWire))return S_FALSE;
     if(count&&!recordings)return E_INVALIDARG;
     std::size_t total=std::size_t(count)*sizeof(ExecuteRecordingWire);
     for(UINT i=0;i<count;++i){
         if(recordings[i].remote)continue;
-        if(!recordings[i].stream)return E_INVALIDARG;
-        for(const auto &chunk:recordings[i].stream->chunks()){
+        for(const auto &chunk:recordings[i].stream.chunks()){
             if(chunk.used>ASB_GPU_RPC_DATA_CAP-total)return S_FALSE;
             total+=chunk.used;
         }
@@ -1116,9 +1213,9 @@ HRESULT GpuPvTransport::executeInline(ObjectId queue,const InlineRecording *reco
     std::size_t offset=0;
     for(UINT i=0;i<count;++i){
         ExecuteRecordingWire wire{recordings[i].remote,0};
-        if(!wire.remote)for(const auto &chunk:recordings[i].stream->chunks())wire.bytes+=chunk.used;
+        if(!wire.remote)for(const auto &chunk:recordings[i].stream.chunks())wire.bytes+=chunk.used;
         std::memcpy(payload.data()+offset,&wire,sizeof(wire));offset+=sizeof(wire);
-        if(!wire.remote)for(const auto &chunk:recordings[i].stream->chunks()){
+        if(!wire.remote)for(const auto &chunk:recordings[i].stream.chunks()){
             if(chunk.used)std::memcpy(payload.data()+offset,chunk.words.get(),chunk.used);
             offset+=chunk.used;
         }
@@ -1161,7 +1258,8 @@ HRESULT GpuPvTransport::queryVideoCodec(const VideoCodecDescription &description
     if (properties) *properties = 0;
     if (!(transportFeatures_ & TransportFeatureVideoCodec)) return DXGI_ERROR_UNSUPPORTED;
     if (bytes > 65536 || (bytes && !configuration)) return E_INVALIDARG;
-    const std::uint64_t args[8] = {device_, 0, properties ? 1ull : 0ull};
+    const auto mode = (requiredFeatures & VideoCodecNativeEncode) ? VideoPacketMode::NativeEncode : VideoPacketMode::Sample;
+    const std::uint64_t args[8] = {device_, static_cast<std::uint64_t>(mode), properties ? 1ull : 0ull};
     DeviceReply reply{};
     try {
         HRESULT status;
@@ -1184,7 +1282,6 @@ HRESULT GpuPvTransport::queryVideoCodec(const VideoCodecDescription &description
 HRESULT GpuPvTransport::importVideoBuffer(std::uint64_t gpuAddress, std::uint64_t bytes, ObjectId &buffer)
 {
     buffer = 0;
-    if (!videoCodecSupported()) return DXGI_ERROR_UNSUPPORTED;
     if (!gpuAddress || !bytes) return E_INVALIDARG;
     const std::uint64_t args[8] = {device_, gpuAddress, bytes};
     DeviceReply reply{};
@@ -1300,12 +1397,11 @@ HRESULT GpuPvTransport::queryCompletion(std::uint64_t queue,std::uint64_t &compl
     completion = 0;
     if(mapped.object&&mapped.allocation.cpu){
         auto *wire=static_cast<QueueCompletionWire *>(mapped.allocation.cpu);
-        if(_InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&wire->failed),0,0))
+        if(loadCompletionValue(&wire->failed))
             return DXGI_ERROR_DEVICE_REMOVED;
-        completion=static_cast<std::uint64_t>(_InterlockedCompareExchange64(
-            reinterpret_cast<volatile LONG64 *>(&wire->completed),0,0));
+        completion=loadCompletionValue(&wire->completed);
         if(completion>=required){
-            if(_InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&wire->failed),0,0))
+            if(loadCompletionValue(&wire->failed))
                 return DXGI_ERROR_DEVICE_REMOVED;
             return S_OK;
         }

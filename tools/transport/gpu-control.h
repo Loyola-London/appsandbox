@@ -5,9 +5,8 @@
 #include <stdint.h>
 #include "standard-surface.h"
 #define ASB_GPU_CONTROL_MAGIC UINT64_C(0x314c5443425341)
-#define ASB_GPU_CONTROL_VERSION 6u
+#define ASB_GPU_CONTROL_VERSION 7u
 #define ASB_GPU_CONTROL_HELLO 1u
-#define ASB_GPU_CONTROL_KICK 2u
 #define ASB_GPU_CONTROL_COMPLETE 3u
 #define ASB_GPU_CONTROL_PROCESS_EXIT 4u
 #define ASB_GPU_CONTROL_QUEUE_CREATE 5u
@@ -35,7 +34,7 @@
 #define ASB_GPU_CONTROL_CLOCK_ANCHOR 27u
 #define ASB_GPU_CONTROL_QUERY_CLOCK 28u
 #define ASB_GPU_CONTROL_CLOCK_SAMPLE 29u
-#define ASB_GPU_CONTROL_BUDGET_CHANGE 30u
+#define ASB_GPU_CONTROL_QUEUE_FAILED 31u
 #define ASB_GPU_CONTROL_PREPARE_EXTERNAL_HEAP 32u
 #define ASB_GPU_CONTROL_EXTERNAL_HEAP_RESULT 33u
 #define ASB_GPU_CONTROL_CLIENT_EXIT 34u
@@ -46,10 +45,11 @@
 #define ASB_GPU_CONTROL_NATIVE_SHARE_OPEN 39u
 #define ASB_GPU_CONTROL_NATIVE_SHARE_RESULT 40u
 #define ASB_GPU_CONTROL_NATIVE_SHARE_DROP_VIEW 41u
+#define ASB_GPU_CONTROL_DISPLAY_MODE 42u
 #define ASB_GPU_CONTROL_FEATURE_MEMORY_INFO (UINT64_C(1) << 21)
 #define ASB_GPU_CONTROL_FEATURE_BLIT (UINT64_C(1) << 25)
 #define ASB_GPU_CONTROL_FEATURE_CLOCK (UINT64_C(1) << 32)
-#define ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE (UINT64_C(1) << 33)
+#define ASB_GPU_CONTROL_FEATURE_QUEUE_FAILURE (UINT64_C(1) << 34)
 #define ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP (UINT64_C(1) << 35)
 #define ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING (UINT64_C(1) << 36)
 #define ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT (UINT64_C(1) << 37)
@@ -57,6 +57,7 @@
 #define ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT (UINT64_C(1) << 39)
 #define ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY (UINT64_C(1) << 40)
 #define ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION (UINT64_C(1) << 41)
+#define ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET (UINT64_C(1) << 42)
 #define ASB_GPU_BLIT_MAX_RECTS 8192u
 typedef struct AsbGpuSystemMemoryRange {
     uint64_t offset, bytes;
@@ -87,6 +88,15 @@ typedef struct AsbGpuControlMessage {
     uint32_t status, reserved;
     uint64_t object, value;
 } AsbGpuControlMessage;
+typedef struct AsbGpuDisplayModeInfo {
+    uint32_t source, width, height, format;
+    uint32_t integer_refresh, refresh_numerator, refresh_denominator;
+    uint32_t scanline, rotation, fixed_output, flags[2];
+} AsbGpuDisplayModeInfo;
+typedef struct AsbGpuDisplayMode {
+    AsbGpuControlMessage control;
+    AsbGpuDisplayModeInfo mode;
+} AsbGpuDisplayMode;
 typedef struct AsbGpuClockAnchor {
     AsbGpuControlMessage control;
     uint64_t qpc, counter;
@@ -115,12 +125,14 @@ typedef struct AsbGpuQueueBinding {
 } AsbGpuQueueBinding;
 #ifdef __cplusplus
 static_assert(sizeof(AsbGpuControlMessage) == 64, "GPU control ABI");
+static_assert(sizeof(AsbGpuDisplayModeInfo) == 48 && sizeof(AsbGpuDisplayMode) == 112, "GPU display mode ABI");
 static_assert(sizeof(AsbGpuClockAnchor) == 96, "GPU clock anchor ABI");
 static_assert(sizeof(AsbGpuBlit) == 200 && sizeof(AsbGpuRect) == 16, "GPU blit ABI");
 static_assert(sizeof(AsbGpuSurfaceAdmission) == 128, "GPU admission ABI");
 static_assert(sizeof(AsbGpuQueueBinding) == 40, "GPU queue binding ABI");
 #else
 _Static_assert(sizeof(AsbGpuControlMessage) == 64, "GPU control ABI");
+_Static_assert(sizeof(AsbGpuDisplayModeInfo) == 48 && sizeof(AsbGpuDisplayMode) == 112, "GPU display mode ABI");
 _Static_assert(sizeof(AsbGpuClockAnchor) == 96, "GPU clock anchor ABI");
 _Static_assert(sizeof(AsbGpuBlit) == 200 && sizeof(AsbGpuRect) == 16, "GPU blit ABI");
 _Static_assert(sizeof(AsbGpuSurfaceAdmission) == 128, "GPU admission ABI");

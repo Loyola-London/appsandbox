@@ -51,9 +51,8 @@ private:
     std::shared_ptr<AsbGpuBudgetPage> budget_;
     std::unordered_map<std::uint64_t,std::weak_ptr<NativeMemoryAccount>> memoryAccounts_;
     std::uint64_t epoch_ = 0;
-    bool backingAccounting_ = false;
-    bool exactRpcProcess_ = false;
     bool nativeAllocation_ = false;
+    bool sharedBudget_ = false;
     Notify notify_;
     std::shared_ptr<ViewerBridge> viewer_;
     std::unique_ptr<QueueBridge> queueBridge_;
@@ -62,12 +61,12 @@ private:
     std::vector<Client> retiredDevices_;
     std::unordered_map<std::uint64_t, PreparedExternalHeap> preparedExternalHeaps_;
     std::unordered_map<std::uint64_t,SystemHeap> systemHeaps_;
-    struct SharedHeap {
+    struct SharedAllocation {
         std::uint64_t owner,bytes;
-        std::shared_ptr<NativeSharedHeap> backing;
+        std::shared_ptr<NativeSharedAllocation> backing;
         bool published=false;
     };
-    std::unordered_map<std::uint64_t,SharedHeap> sharedHeaps_;
+    std::unordered_map<std::uint64_t,SharedAllocation> sharedAllocations_;
     struct PendingPipeline;
     std::map<std::pair<std::uint64_t,std::uint64_t>,std::unique_ptr<PendingPipeline>> pendingPipelines_;
     SubmissionQueue::CompletionWake pipelineWake_;

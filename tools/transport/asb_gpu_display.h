@@ -5,7 +5,7 @@
 #define ASB_DIRECT_FRAME 2u
 #define ASB_DIRECT_ACK 3u
 #define ASB_DIRECT_SOURCE_LOST 4u
-#define ASB_DIRECT_SOURCE_EVENTS 1u /* HELLO.sequence; legacy clients send zero. */
+#define ASB_DIRECT_SOURCE_EVENTS 1u
 #define ASB_DIRECT_SLOTS 3u
 #define ASB_GPU_DISPLAY_SOCKET_NAME "gpu-viewer.sock"
 #define ASB_DIRECT_MAX_STORAGE_BYTES (UINT64_C(3) * 256 * 1024 * 1024)
@@ -21,7 +21,7 @@ typedef struct AsbDirectFrame {
 
 static inline uint32_t asb_direct_format_bytes(uint32_t format)
 {
-    return format == 10 ? 8 : (format == 28 || format == 87) ? 4 : 0;
+    return format == 10 ? 8 : (format == 24 || format == 28 || format == 87) ? 4 : 0;
 }
 
 static inline int asb_direct_ack_matches(const AsbDirectFrame *ack, uint64_t generation,

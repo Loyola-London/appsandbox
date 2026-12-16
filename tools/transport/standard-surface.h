@@ -23,6 +23,7 @@
 #define ASB_SURFACE_KIND_BUFFER 3u
 #define ASB_SURFACE_KIND_STAGING 4u
 #define ASB_SURFACE_KIND_NATIVE_HEAP 5u
+#define ASB_SURFACE_KIND_NATIVE_TEXTURE 6u
 #define ASB_SURFACE_POOL_FEATURE_BUFFERS 1u
 #define ASB_SURFACE_POOL_FEATURE_ADMISSION 2u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES 4u
@@ -30,7 +31,6 @@
 #define ASB_SURFACE_POOL_FEATURE_RG_SHARED 16u
 #define ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL 32u
 #define ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET 64u
-#define ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE 128u
 #define ASB_SURFACE_POOL_FEATURE_FP16 256u
 #define ASB_SURFACE_POOL_FEATURE_RGB10A2 512u
 #define ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP 1024u
@@ -42,6 +42,24 @@
 #define ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE 65536u
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO 1048576u
+#define ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE 2097152u
+#define ASB_SURFACE_POOL_REQUIRED_FEATURES (ASB_SURFACE_POOL_FEATURE_BUFFERS | ASB_SURFACE_POOL_FEATURE_ADMISSION | \
+    ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES | ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING | \
+    ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS | ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT | \
+    ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT | ASB_SURFACE_POOL_FEATURE_FP16 | \
+    ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE)
+static inline int asb_surface_video_format(uint32_t format)
+{
+    return format == 103 || format == 104;
+}
+
+static inline uint64_t asb_surface_rows(uint32_t format, uint32_t height)
+{
+    return (uint64_t)height + (asb_surface_video_format(format) ? height / 2 : 0);
+}
+
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
@@ -49,8 +67,10 @@ static inline uint32_t asb_surface_format_bytes(uint32_t format)
         return 8;
     case 61:
     case 65:
+    case 103:
         return 1;
     case 49:
+    case 104:
         return 2;
     case 24:
     case 28:
@@ -93,36 +113,60 @@ typedef struct AsbNativeHeapDescription {
     uint32_t flags, slot;
     uint64_t epoch;
 } AsbNativeHeapDescription;
+typedef struct AsbNativeTextureDescription {
+    uint64_t magic;
+    uint32_t version, kind;
+    uint32_t width, height, format, subresources;
+    uint64_t bytes, resource_key;
+    uint32_t flags, resource_flags;
+    uint64_t epoch;
+} AsbNativeTextureDescription;
+static inline int asb_native_texture_shape(uint32_t width, uint32_t height,
+                                          uint32_t format, uint32_t subresources,
+                                          uint32_t resource_flags)
+{
+    uint32_t layers = subresources >> 16, mips = subresources & 65535;
+    if (!width || width > 16384 || !height || height > 16384 || !format ||
+        !layers || layers > 2048 || !mips || (resource_flags & ~47u))
+        return 0;
+    uint32_t size = width > height ? width : height;
+    while (size && --mips)
+        size >>= 1;
+    return size && !mips;
+}
 typedef struct AsbSurfacePoolHeader {
     uint64_t magic, epoch, bytes;
     uint32_t version, slots;
     uint64_t process_magic;
     uint32_t process_offset, process_slots;
     uint32_t features;
-    uint32_t ready_adapters;
-    uint8_t reserved[8];
+    uint8_t reserved[12];
 } AsbSurfacePoolHeader;
 #define ASB_GPU_BUDGET_MAGIC UINT64_C(0x31544744425341)
 #define ASB_GPU_BUDGET_PAGE_SIZE UINT64_C(65536)
 typedef struct AsbGpuBudgetPage {
     uint64_t magic, epoch, capacity, committed;
     uint32_t ready_adapters, reserved;
+    uint64_t shared_capacity, shared_committed;
 } AsbGpuBudgetPage;
 #if defined(__ATOMIC_ACQ_REL)
-static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes)
+static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
-    uint64_t used = __atomic_load_n(&page->committed, __ATOMIC_RELAXED);
+    uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+    uint64_t capacity = shared ? __atomic_load_n(&page->shared_capacity, __ATOMIC_ACQUIRE) : page->capacity;
+    uint64_t used = __atomic_load_n(committed, __ATOMIC_RELAXED);
     do {
-        if (used > page->capacity || bytes > page->capacity - used) {
+        if (used > capacity || bytes > capacity - used) {
             return 0;
         }
-    } while (!__atomic_compare_exchange_n(&page->committed, &used, used + bytes,
+    } while (!__atomic_compare_exchange_n(committed, &used, used + bytes,
                                           1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     return 1;
 }
-static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes)
+static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
-    __atomic_fetch_sub(&page->committed, bytes, __ATOMIC_ACQ_REL);
+    uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+    __atomic_fetch_sub(committed, bytes, __ATOMIC_ACQ_REL);
 }
 #endif
 typedef struct AsbSurfacePoolEntry {
@@ -153,6 +197,14 @@ static inline int asb_surface_pool_layout(uint32_t slots, uint32_t *process_offs
         *data_offset = (uint32_t)data;
     return 1;
 }
+static inline uint64_t asb_gpu_shared_memory_budget(uint64_t ram)
+{
+    const uint64_t sixteen_gib = UINT64_C(16) << 30;
+    const uint64_t beyond = ram > sixteen_gib ? ram - sixteen_gib : 0;
+    const uint64_t target = ram / 2 > beyond ? ram / 2 : beyond;
+    const uint64_t maximum = ram - ram / 5;
+    return (target < maximum ? target : maximum) & ~UINT64_C(65535);
+}
 static inline int asb_surface_pool_capacity(uint64_t dedicated, uint64_t system,
                                            uint32_t *slots, uint32_t *data_offset)
 {
@@ -180,6 +232,7 @@ static inline int asb_surface_pool_header_layout(const AsbSurfacePoolHeader *hea
 #ifdef __cplusplus
 static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
 static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
+static_assert(sizeof(AsbNativeTextureDescription)==sizeof(AsbStandardSurface), "native texture ABI");
 static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
               "surface pool ABI");
 static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
@@ -189,6 +242,7 @@ static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
 #else
 _Static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
 _Static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
+_Static_assert(sizeof(AsbNativeTextureDescription)==sizeof(AsbStandardSurface), "native texture ABI");
 _Static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
                "surface pool ABI");
 _Static_assert(sizeof(AsbGpuProcessSlot) == 32 &&

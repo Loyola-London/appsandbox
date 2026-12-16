@@ -34,7 +34,7 @@ bool readHeader(const std::byte *pool, std::size_t bytes, AsbSurfacePoolHeader &
            header.bytes == bytes && header.version == ASB_STANDARD_SURFACE_VERSION &&
            header.process_magic == ASB_PROCESS_POOL_MAGIC &&
            asb_surface_pool_header_layout(&header, dataOffset) &&
-           (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES);
+           (header.features & ASB_SURFACE_POOL_REQUIRED_FEATURES) == ASB_SURFACE_POOL_REQUIRED_FEATURES;
 }
 
 std::uint64_t processIdentity(const std::byte *pool, std::uint32_t processOffset,
@@ -222,7 +222,10 @@ private:
         const bool validKind = texture
             ? (textureSurfaceKind(surface.kind) && texel && surface.width && surface.height &&
                surface.row_pitch >= std::uint64_t(surface.width) * texel && !(surface.row_pitch & 255) &&
-               std::uint64_t(surface.row_pitch) * surface.height <= surface.bytes &&
+               surface.row_pitch * asb_surface_rows(surface.format, surface.height) <= surface.bytes &&
+               (!asb_surface_video_format(surface.format) ||
+                (surface.kind == 1 && surface.flags == ASB_SURFACE_SIMULTANEOUS_ACCESS &&
+                 !((surface.width | surface.height) & 1))) &&
                (staging ? surface.format == 88 && !surface.flags :
                    !(surface.flags & ~(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_SIMULTANEOUS_ACCESS))))
             : (surface.kind == ASB_SURFACE_KIND_BUFFER && !(surface.flags & ~ASB_SURFACE_CPU_WRITE_COMBINE) && !surface.width && !surface.height &&
@@ -274,9 +277,8 @@ GpuPvRpc::GpuPvRpc(std::shared_ptr<void> pool, std::size_t poolBytes, Notify not
         epoch_ = header.epoch;
         slots_ = header.slots;
         processOffset_ = header.process_offset;
-        backingAccounting_ = (header.features & ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING) != 0;
-        exactRpcProcess_ = (header.features & ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS) != 0;
         nativeAllocation_ = (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION) != 0;
+        sharedBudget_ = (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET);
         pipelineQueue_=dispatch_queue_create("AppSandbox.PSOCompilationQueue",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,QOS_CLASS_USER_INITIATED,0));
         queueBridge_ = std::make_unique<QueueBridge>(epoch_, notify_,std::move(wake));
@@ -373,7 +375,7 @@ bool GpuPvRpc::prepareExternalHeap(const AsbGpuControlMessage &message)
     if (!MACH_PORT_VALID(heapInbox_))
         reply.status = notImplemented;
     else if (found != clients_.end() && !message.status && message.object &&
-        processIdentity(pool_, processOffset_, found->second.processId, exactRpcProcess_ ? found->second.processKey : 0) == found->second.processKey &&
+        processIdentity(pool_, processOffset_, found->second.processId, found->second.processKey) == found->second.processKey &&
         !preparedExternalHeaps_.count(message.sequence)) {
         AsbSurfacePoolHeader header{};
         if (!readHeader(pool_, poolBytes_, header) || header.epoch != epoch_ ||
@@ -436,19 +438,19 @@ bool GpuPvRpc::handleNativeShare(const AsbGpuControlMessage &message)
     const auto client=clients_.find(message.client);
     if(message.type==ASB_GPU_CONTROL_NATIVE_SHARE_PUBLISHED){
         if(!message.client||message.sequence||!message.value)return false;
-        const auto found=sharedHeaps_.find(message.object);
-        if(found==sharedHeaps_.end()||found->second.owner!=message.client||
+        const auto found=sharedAllocations_.find(message.object);
+        if(found==sharedAllocations_.end()||found->second.owner!=message.client||
             found->second.bytes!=message.value||found->second.published)return false;
         found->second.published=true;
-        if(client!=clients_.end())client->second.device->markNativeHeapShared(message.object);
+        if(client!=clients_.end())client->second.device->markNativeAllocationShared(message.object);
         return true;
     }
     if(message.type==ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED){
         if(!message.client||message.sequence||message.value)return false;
-        const auto found=sharedHeaps_.find(message.object);
-        if(found!=sharedHeaps_.end()){
+        const auto found=sharedAllocations_.find(message.object);
+        if(found!=sharedAllocations_.end()){
             if(found->second.owner!=message.client)return false;
-            sharedHeaps_.erase(found);
+            sharedAllocations_.erase(found);
         }
         return true;
     }
@@ -463,14 +465,14 @@ bool GpuPvRpc::handleNativeShare(const AsbGpuControlMessage &message)
         return true;
     }
     if(message.type!=ASB_GPU_CONTROL_NATIVE_SHARE_OPEN||!message.client||!message.sequence||message.value)return false;
-    const auto found=sharedHeaps_.find(message.object);
+    const auto found=sharedAllocations_.find(message.object);
     AsbGpuControlMessage result=message;
     result.type=ASB_GPU_CONTROL_NATIVE_SHARE_RESULT;
     result.object=0;
     result.status=invalidArgument;
-    if(client!=clients_.end()&&found!=sharedHeaps_.end()&&found->second.published){
+    if(client!=clients_.end()&&found!=sharedAllocations_.end()&&found->second.published){
         try{
-            const auto reply=client->second.device->importNativeHeap(found->second.backing);
+            const auto reply=client->second.device->importNativeAllocation(found->second.backing);
             result.status=reply.status;
             if(!reply.status)result.object=reply.values[0];
         }catch(const std::bad_alloc &){result.status=outOfMemory;}
@@ -615,7 +617,7 @@ bool GpuPvRpc::reapExitedProcesses()
     const bool live = readHeader(pool_, poolBytes_, header) && header.epoch == epoch_;
     try {
         for (auto it = clients_.begin(); it != clients_.end();) {
-            if (!live || processIdentity(pool_, processOffset_, it->second.processId, exactRpcProcess_ ? it->second.processKey : 0) != it->second.processKey) {
+            if (!live || processIdentity(pool_, processOffset_, it->second.processId, it->second.processKey) != it->second.processKey) {
                 retireClient(it->first, it->second);
                 it = clients_.erase(it);
             } else
@@ -691,7 +693,8 @@ bool GpuPvRpc::handleBlit(const AsbGpuControlMessage &message)
         struct ScopedTexture { id<MTLTexture> value; ~ScopedTexture() { [value release]; } };
         ScopedTexture source{import(blit.source)}, destination{import(blit.destination)};
         if (!source.value || !destination.value) return reject(notImplemented);
-        const auto result = queue->submitSurfaceBlit(source.value, destination.value, regions, waits);
+        const bool opaque=blit.source.format==88||blit.source.format==92||blit.source.format==93;
+        const auto result = queue->submitSurfaceBlit(source.value, destination.value, regions, waits,opaque);
         if (result.status != SubmissionStatus::Submitted)
             return reject(result.status == SubmissionStatus::UnsupportedCommand ? notImplemented : ASB_GPU_CONTROL_DEVICE_REMOVED);
         if (!queueBridge_->submitted(message.client, result.completion)) return false;
@@ -714,7 +717,7 @@ std::shared_ptr<NativeMemoryAccount> GpuPvRpc::memoryAccount(std::uint64_t proce
     if (const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
         if (auto account=it->second.lock()) return account;
     pruneMemoryAccounts();
-    auto account=std::make_shared<NativeMemoryAccount>(budget_);
+    auto account=std::make_shared<NativeMemoryAccount>(budget_,sharedBudget_);
     memoryAccounts_.emplace(processKey,account);
     return account;
 }
@@ -724,39 +727,27 @@ bool GpuPvRpc::handleMemoryQuery(const AsbGpuControlMessage &message)
     auto receipt = message;
     receipt.type = ASB_GPU_CONTROL_MEMORY_INFO;
     receipt.object = receipt.value = 0;
-    const auto processKey = message.object <= UINT32_MAX ? processIdentity(pool_, processOffset_, message.object, exactRpcProcess_ ? message.client : 0) : 0;
+    const auto processKey = message.object <= UINT32_MAX ? processIdentity(pool_, processOffset_, message.object, message.client) : 0;
     if (!message.client || !message.sequence || message.status || !processKey || message.value > 1 ||
-        (backingAccounting_ && processKey != message.client)) {
+        processKey != message.client) {
         receipt.status = invalidArgument;
         return notify_(receipt);
     }
-    if (message.value) return notify_(receipt);
+    if (message.value) {
+        if(sharedBudget_){
+            if(const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
+                if(const auto account=it->second.lock())receipt.value=account->sharedUsed();
+        }
+        return notify_(receipt);
+    }
     id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
     if (!metal) { receipt.status = ASB_GPU_CONTROL_DEVICE_REMOVED; return notify_(receipt); }
-    const auto limit = static_cast<std::uint64_t>(poolBytes_ - dataOffset_);
+    const auto limit = budget_->capacity;
     receipt.object = std::min<std::uint64_t>(metal.recommendedMaxWorkingSetSize, limit);
     [metal release];
     std::uint64_t usage = 0;
-    if (budget_) {
-        if (const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
-            if (const auto account=it->second.lock()) usage=account->residentUsed();
-    } else {
-        try {
-            std::unordered_set<const void *> seen;
-            const auto limit = backingAccounting_ ? UINT64_MAX : receipt.object;
-            const auto account = [&](const Client &client) {
-                if (client.processId != message.object || client.processKey != processKey) return;
-                const auto bytes = client.device->allocatedBytes(seen, backingAccounting_);
-                usage += std::min(bytes, limit - usage);
-            };
-            for (const auto &entry : clients_) account(entry.second);
-            if (backingAccounting_) for (const auto &client : retiredDevices_) account(client);
-        } catch (const std::bad_alloc &) {
-            receipt.object = 0;
-            receipt.status = outOfMemory;
-            return notify_(receipt);
-        }
-    }
+    if (const auto it=memoryAccounts_.find(processKey);it!=memoryAccounts_.end())
+        if (const auto account=it->second.lock()) usage=account->residentUsed();
     receipt.value = usage;
     std::fprintf(stderr, "GPU-PV memory: pid=%llu budget=%llu usage=%llu\n",
         static_cast<unsigned long long>(message.object), static_cast<unsigned long long>(receipt.object),
@@ -786,7 +777,7 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
 {
     if (!epoch_ || message.magic != ASB_GPU_CONTROL_MAGIC ||
         message.version != ASB_GPU_CONTROL_VERSION || message.epoch != epoch_ ||
-        bool(message.reserved) != (message.type == ASB_GPU_CONTROL_RPC_CALL && exactRpcProcess_))
+        bool(message.reserved) != (message.type == ASB_GPU_CONTROL_RPC_CALL))
         return false;
     if (message.type == ASB_GPU_CONTROL_CLIENT_EXIT) {
         if (!message.client || !message.sequence || message.status || message.object || message.value)
@@ -877,8 +868,7 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
         if (!key || (found != clients_.end() &&
             (found->second.processId != message.status || found->second.processKey != key))) {
             reply.status = ASB_GPU_CONTROL_ACCESS_DENIED;
-        } else if (request.opcode == ASB_D3D_RELEASE_CLIENT ||
-                   request.opcode == static_cast<std::uint32_t>(DeviceOperation::ReleaseClient)) {
+        } else if (request.opcode == ASB_D3D_RELEASE_CLIENT) {
             if (request.dataBytes)
                 reply.status = invalidArgument;
             else if(found!=clients_.end()){
@@ -901,7 +891,7 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                     reply.status = outOfMemory;
                 else
                     found = clients_.emplace(message.client,
-                        Client{key, message.status, std::make_unique<DeviceService>(viewer_,message.status,key,memoryAccount(key),exactRpcProcess_)}).first;
+                        Client{key, message.status, std::make_unique<DeviceService>(viewer_,message.status,key,memoryAccount(key))}).first;
             }
             if (!reply.status) {
                 std::vector<std::byte> input(frame.input_bytes);
@@ -973,9 +963,7 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                     }
                 } else if (request.opcode == static_cast<std::uint32_t>(DeviceOperation::ImportVideoBuffer)) {
                     const auto &args = request.args;
-                    if (!exactRpcProcess_) {
-                        reply.status = notImplemented;
-                    } else if (!input.empty() || args[3] || args[4] || args[5] || args[6] || args[7]) {
+                    if (!input.empty() || args[3] || args[4] || args[5] || args[6] || args[7]) {
                         reply.status = invalidArgument;
                     } else {
                         reply.status = notImplemented;
@@ -1017,7 +1005,9 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                             deferred=true;
                         };
                     }
-                    reply=found->second.device->dispatch(request,std::move(input),defer);
+                    const bool sharedTexture=nativeAllocation_&&operation==DeviceOperation::CreateTexture&&request.args[7]==1;
+                    if(sharedTexture)reply=found->second.device->dispatch(request,input,defer);
+                    else reply=found->second.device->dispatch(request,std::move(input),defer);
                     if(deferred)return true;
                     if (!reply.status) {
                         if (operation == DeviceOperation::CreateDevice) {
@@ -1026,27 +1016,28 @@ bool GpuPvRpc::handle(const AsbGpuControlMessage &message,int memoryFd,
                             if(!validPool||!(header.features&ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED))
                                 reply.values[1]&=~TransportFeatureSharedAlpha8;
                             if (validPool) {
-                                if (header.features & ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE)
-                                    reply.values[5] |= ExtendedTransportFeatureWriteCombineMapping;
+                                reply.values[5] |= ExtendedTransportFeatureWriteCombineMapping;
                                 if (header.features & ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY)
                                     reply.values[5] |= ExtendedTransportFeatureSystemMemory;
-                                if (nativeAllocation_ && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION))
+                                if (nativeAllocation_ && (header.features & ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION)){
                                     reply.values[5] |= ExtendedTransportFeatureNativeAllocation;
-                                if (header.features & ASB_SURFACE_POOL_FEATURE_FP16)
-                                    reply.values[1] |= TransportFeatureSharedFP16;
-                                if (header.features & ASB_SURFACE_POOL_FEATURE_RGB10A2)
-                                    reply.values[1] |= TransportFeatureSharedRGB10A2;
+                                    if(header.features&ASB_SURFACE_POOL_FEATURE_NATIVE_TEXTURE)
+                                        reply.values[5]|=ExtendedTransportFeatureNativeTexture;
+                                }
+                                if (header.features & ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO)
+                                    reply.values[5] |= ExtendedTransportFeatureSharedVideo;
+                                reply.values[1] |= TransportFeatureSharedFP16|TransportFeatureSharedRGB10A2;
                                 if ((header.features & ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP) &&
                                     MACH_PORT_VALID(heapInbox_) && found->second.device->supportsExternalHeap(reply.values[0]))
                                     reply.values[1] |= TransportFeatureExternalHeap;
                             }
-                        } else if (nativeAllocation_&&
-                                   operation==DeviceOperation::CreateHeap&&
-                                   request.args[7]&&reply.values[1]==request.args[7]) {
+                        } else if (sharedTexture||(nativeAllocation_&&operation==DeviceOperation::CreateHeap&&
+                                   request.args[7]&&reply.values[1]==request.args[7])) {
                             const auto object=reply.values[0],bytes=reply.values[1];
                             try{
-                                auto backing=found->second.device->shareNativeHeap(object,bytes);
-                                if(backing&&sharedHeaps_.emplace(object,SharedHeap{message.client,bytes,std::move(backing)}).second){
+                                auto backing=found->second.device->shareNativeAllocation(object,bytes,
+                                    sharedTexture?input.data():nullptr,sharedTexture?input.size():0);
+                                if(backing&&sharedAllocations_.emplace(object,SharedAllocation{message.client,bytes,std::move(backing)}).second){
                                     nativeObject=object;nativeBytes=bytes;
                                 }else reply.status=invalidArgument;
                             }catch(const std::bad_alloc &){reply.status=outOfMemory;}

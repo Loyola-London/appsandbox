@@ -20,16 +20,15 @@ namespace asb {
 struct PrivateHeapArena;
 struct PrivateHeapSpan;
 struct ExternalHeapBacking;
-struct NativeSharedHeap;
+struct NativeSharedAllocation;
 
 // One service owns the objects of a single bound Windows GPU-PV client.
 class DeviceService {
 public:
     static void useSecondaryObjectNamespace();
     DeviceService(std::shared_ptr<ViewerBridge> viewer,std::uint32_t pid,std::uint64_t key,
-        std::shared_ptr<NativeMemoryAccount> account,bool videoTransportSupported)
-        :viewer_(std::move(viewer)),viewerPid_(pid),viewerKey_(key),account_(std::move(account)),
-          videoTransportSupported_(videoTransportSupported){}
+        std::shared_ptr<NativeMemoryAccount> account)
+        :viewer_(std::move(viewer)),viewerPid_(pid),viewerKey_(key),account_(std::move(account)){}
     ~DeviceService();
     DeviceService(const DeviceService &) = delete;
     DeviceService &operator=(const DeviceService &) = delete;
@@ -51,9 +50,9 @@ public:
         std::shared_ptr<void> lease, std::shared_ptr<ExternalHeapBacking> &backing,
         mach_port_t &memory);
     DeviceReply adoptExternalHeap(std::uint64_t device, const std::shared_ptr<ExternalHeapBacking> &backing);
-    std::shared_ptr<NativeSharedHeap> shareNativeHeap(std::uint64_t object,std::uint64_t bytes);
-    void markNativeHeapShared(std::uint64_t object);
-    DeviceReply importNativeHeap(const std::shared_ptr<NativeSharedHeap> &);
+    std::shared_ptr<NativeSharedAllocation> shareNativeAllocation(std::uint64_t object,std::uint64_t bytes, const void *input=nullptr,std::size_t inputBytes=0);
+    void markNativeAllocationShared(std::uint64_t object);
+    DeviceReply importNativeAllocation(const std::shared_ptr<NativeSharedAllocation> &);
     bool drainBackingWork();
     void collectBackingRetirements();
     bool releasePending() const { return releasePending_; }
@@ -72,14 +71,12 @@ public:
         std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t rowPitch,
         std::shared_ptr<void> storageLease);
     std::shared_ptr<SubmissionQueue> queue(std::uint64_t id) const;
-    std::uint64_t allocatedBytes(std::unordered_set<const void *> &seen, bool backingAccounting) const;
 
 private:
     std::shared_ptr<ViewerBridge> viewer_;
     std::uint32_t viewerPid_=0;
     std::uint64_t viewerKey_=0;
     std::shared_ptr<NativeMemoryAccount> account_;
-    bool videoTransportSupported_=false;
     struct Recording {
         std::vector<std::shared_ptr<const std::vector<std::byte>>> ranges;
         std::vector<std::byte> partial;
@@ -110,7 +107,7 @@ private:
     std::unordered_map<std::uint64_t,std::weak_ptr<void>> retiredMapped_;
     struct HeapResource { id<MTLHeap> native; NativeMemoryLease memory; bool everSparse=false; };
     std::unordered_map<std::uint64_t,HeapResource> heaps_;
-    std::unordered_map<std::uint64_t,bool> sharedNativeHeaps_;
+    std::unordered_map<std::uint64_t,bool> sharedNativeAllocations_;
     using ExternalHeaps = std::unordered_map<std::uint64_t, std::shared_ptr<ExternalHeapBacking>>;
     ExternalHeaps externalHeaps_;
     bool releasePending_ = false;
@@ -171,6 +168,7 @@ private:
     std::uint32_t publishTypedBufferViews(std::uint64_t buffer,std::uint64_t first,std::uint64_t count,
         const void *input,std::size_t inputBytes);
     void registerTexture(std::uint64_t identity,const NativeTextureStorage &texture,const TextureDescription &description);
+    bool makeResourceBufferView(const BufferResource &,const BufferResource *,NativeView &);
     bool makeResourceTextureView(id<MTLTexture> texture,NativeView &view);
     id<MTLAllocation> backingAllocation(std::uint64_t resource,NativeMemoryLease *memory=nullptr) const;
     void updateResidency(id<MTLAllocation> allocation, bool resident);
